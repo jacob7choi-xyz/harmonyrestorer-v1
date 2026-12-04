@@ -4,6 +4,8 @@ This document fixes, before any noise file is downloaded, which noise model v2 m
 
 > **Note:** When this document was written on 2026-11-26, no candidate noise file had been downloaded or listened to; the only Freesound audio this project had downloaded was the three evaluation clips below. For an earlier survey, 70 Freesound sound pages were read on 2026-11-24, and 38 of them are among the candidates found below; no other candidate's page had been read. The merge of this document is the timestamp for the rules below.
 
+> **Note:** Amended on 2026-12-04, before the manifest or the split was computed. Stage A was done on 2026-11-26: of the 339 sounds the search found, 5 were left out as evaluation clips or uploads by their uploaders, 334 pages were read, and 38 passed. The author downloaded those 38 original files on 2026-12-04, and each one's duration, sample rate, file type and size matched its page. The author then decided to accept the 38 without stage B, so no one has listened to them. This amendment records that decision, fixes how the split orders uploaders and measures duration, and states how the manifest builder runs.
+
 ## Why
 
 Starting model v2's training is the author's decision, taken on 2026-11-26. It does not follow from a rule: Phase 0's gate failed (`docs/model-v2-phase0.md`), and the gain-steps rule (`docs/model-v2-gain-steps.md`) did not call for training. What those measurements did show, on the six demo recordings:
@@ -51,11 +53,15 @@ A page that says too little to decide criterion 3, 4 or 5 is rejected. Each deci
 
 After download, the author listens to every candidate that passed stage A, in full. A candidate is rejected if music, speech or any sound other than record surface noise and the playback chain's own hum or rumble is audible anywhere. Only candidate clips are listened to, never evaluation audio. This stage is one listener's judgement, and the manifest says so.
 
+> **Note:** Stage B was not done for the 38 candidates that passed stage A on 2026-11-26. On 2026-12-04 the author decided to accept them on stage A alone. Each of their manifest entries records the stage B decision as `not listened (author's decision, 2026-12-04)`. That value changes only through a later amendment that says who listened, when, and what was rejected.
+
 ## Download
 
 The search that found the candidates read Freesound's search result pages on 2026-11-26 (11 queries, CC0 and at least 10 seconds, up to 12 pages each). It found 339 distinct sounds, 713.2 minutes in all, from 244 uploaders, before any screening. That is an upper bound: the search was not exhaustive, and no candidate had been screened.
 
 The original files need a logged-in Freesound account. The author downloads them through their own account, from a list of the stage A passes with each file's ID and size and the total size, after the total is stated. Files go into a new directory (`data/noise_freesound_cc0_train`) and are treated as untrusted: they are read only by code that does not run from that directory, with Python's isolated mode.
+
+The manifest builder runs from the repository root under `python -I`. The project is not installed in its environment, so the builder's launcher adds only the repository root to `sys.path` and then runs the builder module. The noise directory is never on `sys.path` and is never the working directory; its files are opened only by path. The builder computes every file's SHA-256 itself from the file's bytes.
 
 ## Manifest
 
@@ -63,7 +69,7 @@ Each accepted clip has one manifest entry with: the Freesound ID, the page URL, 
 
 ## Split
 
-Clips are split by uploader, so that validation noise never comes from an uploader whose clips are in training. The uploaders are put in an order by a permutation seeded with 20261127 and gone through in that order. An uploader is taken into validation if adding their clips keeps validation at or below 20% of the accepted duration, and is skipped otherwise; the pass stops once validation holds at least 10%. Every uploader not taken into validation is training noise. If the pass ends with validation below 10%, the split is not used, and this document is amended before any training. The split is written into the manifest.
+Clips are split by uploader, so that validation noise never comes from an uploader whose clips are in training. An uploader is the account name as the clip's Freesound page shows it, taken from the stage A record and never from the file name, because file names change its case and punctuation. The uploaders are sorted by that exact string in Python's default string order (by code point, so case matters), then put in an order by `np.random.Generator(np.random.PCG64(20261127)).permutation(n)`, where `n` is the number of uploaders, and gone through in that order. A clip's duration, for the shares below, is its decoded frame count divided by its sample rate, as soundfile reports them; MP3 files are measured the same way. An uploader is taken into validation if adding their clips keeps validation at or below 20% of the accepted duration, and is skipped otherwise; the pass stops once validation holds at least 10%. Every uploader not taken into validation is training noise. If the pass ends with validation below 10%, the split is not used, and this document is amended before any training. The split is written into the manifest.
 
 How much each source and each uploader contributes to a training pair is decided in the pair-generation document, after the accepted duration is known.
 
@@ -71,5 +77,6 @@ How much each source and each uploader contributes to a training pair is decided
 
 - The real training noise is vinyl and other records that pass screening, not 78 rpm shellac. Its spectrum and clicks may differ from those of the 78 transfers that study 2 uses.
 - Stage A depends on what uploaders wrote. Stage B is one listener.
+- For the 38 clips accepted on 2026-12-04, stage B was not done: no one has listened to them. Music, speech or other sounds that their pages do not mention may be in the training noise, and a model trained on it may learn to remove such sounds as noise.
 - The candidate count is from search result pages only. The accepted duration is not known until screening ends, and it may be much smaller.
 - Nothing here checks that training on this noise changes v2's results on real 78 transfers.
