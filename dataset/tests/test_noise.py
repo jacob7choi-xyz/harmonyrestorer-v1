@@ -2,6 +2,11 @@
 
 from __future__ import annotations
 
+import dataclasses
+import hashlib
+import platform
+import sys
+
 import numpy as np
 import pytest
 
@@ -340,3 +345,77 @@ class TestRandomDegradation:
             assert abs(measured_snr - params.hiss_snr_db) < 1.0, (
                 f"Measured SNR {measured_snr:.1f} dB vs requested {params.hiss_snr_db:.1f} dB"
             )
+
+
+# A fixed frame, and seeds 0 to 4, which between them turn on crackle (1, 3), hum (1, 4),
+# saturation (3, 4) and both hiss colours.
+_FRAME = np.random.default_rng(20261205).uniform(-0.5, 0.5, 32_000).astype(np.float32)
+_SEEDS = range(5)
+# SHA-256 of random_degradation(_FRAME, 16000, seed=s) for seeds 0 to 4, computed with the
+# code before include_rolloff was added. FFT and filter output can differ in the last bits
+# between platforms, so the digests bind only on the platform they were computed on.
+_DIGEST_PLATFORM = "darwin_arm64"
+_DEFAULT_DIGESTS = (
+    "ff78fe8c5207ec0df301ad21eaac6dc81fcafaed07c5afaf1db88fd61dad5a84",  # pragma: allowlist secret
+    "2deff648a86acbe5b11356c8bd92474990e654440fd2a6d7f379af2d27c1c8c7",  # pragma: allowlist secret
+    "e933e69f2c1fdea1a0ce5b38d1e7565fe631a8d70eb98a80ff649a327404accb",  # pragma: allowlist secret
+    "d11d3a5efdc2803fdd8bdd07cd870bb9847121eff689bd7a8051b1d1753e6c9b",  # pragma: allowlist secret
+    "a42296d0741fcc11ef845c58710a59338b041c7496ec00451fca4b329481ddb3",  # pragma: allowlist secret
+)
+
+
+def _replayed(seed: int, *, rolloff: bool) -> tuple[np.ndarray, DegradationParams]:
+    """random_degradation's draws, replayed in its order, then apply_degradation.
+
+    The draws are made one by one from a fresh generator in the order random_degradation's
+    keywords appear, with every option allowed; the same generator then draws the noise.
+    """
+    rng = np.random.default_rng(seed)
+    params = DegradationParams(
+        enable_hiss=True,
+        hiss_snr_db=rng.uniform(5.0, 30.0),
+        hiss_color=rng.choice(["pink", "brown"]),
+        enable_rolloff=rolloff,
+        rolloff_hz=rng.uniform(4000.0, 8000.0),
+        enable_crackle=bool(rng.random() > 0.5),
+        crackle_density=rng.uniform(0.0002, 0.002),
+        crackle_amplitude=rng.uniform(0.01, 0.1),
+        enable_hum=bool(rng.random() > 0.7),
+        hum_amplitude=rng.uniform(0.005, 0.05),
+        hum_freq=rng.choice([50.0, 60.0]),
+        enable_saturation=bool(rng.random() > 0.6),
+        saturation_drive=rng.uniform(0.1, 0.6),
+    )
+    return apply_degradation(_FRAME, SR, params, rng=rng), params
+
+
+class TestRandomDegradationRolloffOption:
+    """include_rolloff leaves the default output unchanged, and False only skips the filter."""
+
+    @pytest.mark.parametrize("seed", _SEEDS)
+    def test_the_default_is_the_replayed_draws_with_the_filter(self, seed: int) -> None:
+        expected, expected_params = _replayed(seed, rolloff=True)
+        degraded, params = random_degradation(_FRAME, SR, seed=seed)
+        assert params == expected_params
+        assert degraded.tobytes() == expected.tobytes()
+
+    @pytest.mark.skipif(
+        f"{sys.platform}_{platform.machine()}" != _DIGEST_PLATFORM,
+        reason=f"digests bind only on {_DIGEST_PLATFORM}",
+    )
+    def test_the_default_output_has_the_digests_from_before_the_option(self) -> None:
+        digests = tuple(
+            hashlib.sha256(random_degradation(_FRAME, SR, seed=seed)[0].tobytes()).hexdigest()
+            for seed in _SEEDS
+        )
+        assert digests == _DEFAULT_DIGESTS
+
+    @pytest.mark.parametrize("seed", _SEEDS)
+    def test_without_the_filter_every_draw_is_the_defaults(self, seed: int) -> None:
+        expected, expected_params = _replayed(seed, rolloff=False)
+        degraded, params = random_degradation(_FRAME, SR, seed=seed, include_rolloff=False)
+        _, default_params = random_degradation(_FRAME, SR, seed=seed)
+        assert params == dataclasses.replace(default_params, enable_rolloff=False)
+        assert params == expected_params
+        assert degraded.tobytes() == expected.tobytes()
+        assert degraded.tobytes() != random_degradation(_FRAME, SR, seed=seed)[0].tobytes()
