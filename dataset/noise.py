@@ -310,12 +310,13 @@ def random_degradation(
     include_crackle: bool = True,
     include_hum: bool = True,
     include_saturation: bool = True,
+    include_rolloff: bool = True,
     seed: int | None = None,
 ) -> tuple[np.ndarray, DegradationParams]:
     """Apply randomized analog degradation for data augmentation.
 
-    Always applies tape hiss and rolloff. Optionally includes crackle,
-    hum, and saturation with random probability and intensity.
+    Always applies tape hiss, and applies rolloff unless `include_rolloff` is False.
+    Optionally includes crackle, hum, and saturation with random probability and intensity.
 
     Args:
         signal: Clean audio signal.
@@ -324,6 +325,7 @@ def random_degradation(
         include_crackle: Whether crackle can be randomly enabled.
         include_hum: Whether hum can be randomly enabled.
         include_saturation: Whether saturation can be randomly enabled.
+        include_rolloff: Whether the rolloff is applied; its cutoff is drawn either way.
         seed: Random seed for reproducibility (None = non-deterministic).
 
     Returns:
@@ -332,11 +334,10 @@ def random_degradation(
     rng = np.random.default_rng(seed)
 
     params = DegradationParams(
-        # Always-on effects
         enable_hiss=True,
         hiss_snr_db=rng.uniform(snr_range[0], snr_range[1]),
         hiss_color=rng.choice(["pink", "brown"]),
-        enable_rolloff=True,
+        enable_rolloff=include_rolloff,
         rolloff_hz=rng.uniform(4000.0, 8000.0),
         # Optional effects (50% chance each)
         enable_crackle=include_crackle and rng.random() > 0.5,
