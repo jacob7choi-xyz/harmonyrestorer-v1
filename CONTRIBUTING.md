@@ -108,14 +108,15 @@ uv run python -m dataset.generate_pairs data/frames/ --output data/pairs/ --seed
 Requires a CUDA GPU for practical training times. A Tesla T4 (15 GB VRAM) works well:
 
 ```bash
-uv run python -m dataset.train --pairs data/pairs/ --epochs 100 --batch-size 16
+uv run python -m dataset.train --pairs data/pairs/ --checkpoint-dir data/training_runs/opgan_1 \
+    --epochs 100 --batch-size 16
 ```
 
 Training features:
 - CUDA mixed precision (float16) enabled automatically on CUDA GPUs
-- Checkpoints saved to `checkpoints/` (best.pt, every 10 epochs, final.pt)
-- Resume from checkpoint: `--resume checkpoints/best.pt`
-- Training config saved to `checkpoints/train_config.json`
+- Checkpoints saved to the new directory named by `--checkpoint-dir` (best.pt, every 10 epochs, final.pt). An existing directory is refused, so a run never replaces a checkpoint on disk, such as the served `checkpoints/final.pt`.
+- Resume from a checkpoint into another new directory: `--resume data/training_runs/opgan_1/best.pt --checkpoint-dir data/training_runs/opgan_1b`
+- Training config saved to `train_config.json` in the run's directory
 
 MPS (Apple Silicon) works but is ~6x slower than a T4. CPU is not practical.
 
