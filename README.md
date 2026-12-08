@@ -191,8 +191,10 @@ uv run python -m dataset.preprocess data/raw/ --output data/clean_frames/
 # Generate noisy/clean training pairs (5 variants per frame, seeded for reproducibility)
 uv run python -m dataset.generate_pairs data/clean_frames/ --output data/pairs/ --seed 42
 
-# Train OpGAN (CUDA GPU recommended; 100 epochs took about 51 hours on a T4)
-uv run python -m dataset.train --pairs data/pairs/ --epochs 100 --batch-size 16
+# Train OpGAN (CUDA GPU recommended; 100 epochs took about 51 hours on a T4).
+# Each run writes into a new --checkpoint-dir and refuses one that exists.
+uv run python -m dataset.train --pairs data/pairs/ --checkpoint-dir data/training_runs/opgan_1 \
+    --epochs 100 --batch-size 16
 ```
 
 Current dataset: 145 tracks from 14 composers, 29,240 clean frames, 146,200 training pairs. Source audio is CC/public domain; noise is synthetically generated (tape hiss, vinyl crackle, mains hum, HF rolloff, tape saturation).
