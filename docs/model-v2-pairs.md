@@ -149,7 +149,7 @@ The training side has 27,008 frames and the validation side 2,232 (7.63%). Ten r
 | Tchaikovsky, Symphony No. 6, first movement | Czech National Symphony Orchestra | 411 | 414 |
 | Tchaikovsky, Symphony No. 6, third movement | Czech National Symphony Orchestra | 264 | 267 |
 
-The cause of these differences was not examined. The pairs use the rebuilt frames only, and the run manifest records the SHA-256 of each rebuilt frame's samples.
+The cause of these differences was not examined. The pairs use the rebuilt frames only, and the run manifest records one SHA-256 over a list of every rebuilt frame's name and sample digest.
 
 ### Checks
 
@@ -181,6 +181,15 @@ A pair's count is the number of its noisy samples at -1.0 or 1.0 after the clip 
 | `mixed`, validation | Real | 5,599 | 844 (15.07%) | 5,157 | 43 |
 
 Real-noise pairs reached a limit more often than synthetic ones; the pairs that did had fewer samples at a limit on average (4.8 in training and 6.1 in validation, against 76.4 and 104.4 for synthetic noise in `mixed`). These counts are reported, not acted on; no pair was removed.
+
+### Corrections to the text above
+
+These were found on 2026-12-08, after the run. The text above is left as it was written, except the sentence on the frame digest under "Frames", which was corrected in place.
+
+- **The run manifest's inputs.** The run manifest records the SHA-256 of the two pinned manifests, the 145 raw files and the 38 noise files. It does not record the digest of `benchmark/manifests/training_corpus.json`; the clean split manifest carries `corpus_sha256`, a digest over the corpus's per-file digests in filename order, not over that file's bytes.
+- **The 10-second floor.** Every accepted clip is at least 10 seconds long (the shortest is 10.517 s), but the floor was applied in stage A screening (`docs/model-v2-noise.md`, criterion 2), not by the generator.
+- **78 rpm noise.** One training clip, Freesound 350323, is described in its stage A record as the end of a 78; see the note in `docs/model-v2-noise.md`. No other accepted clip's stage A title or summary mentions a 78 or shellac; no clip has been listened to.
+- **The clean recordings.** Nothing in the repository shows that they are modern studio recordings. What can be read is that all 145 carry the date tag 2012.
 
 ## Not decided here
 

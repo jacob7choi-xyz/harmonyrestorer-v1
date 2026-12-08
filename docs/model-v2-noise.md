@@ -26,6 +26,8 @@ v1 was trained on synthetic noise only (`dataset/noise.py`). This phase adds rea
 
 A synthesis shaped like 78 rpm shellac noise is not built in this phase. The only 78 rpm noise this project holds is either reserved for evaluation (the three Freesound clips below) or excluded from training (the Aalto set), so no source for its settings exists that is not an evaluation set. Real shellac noise for training could later come from the author's own recordings of 78 rpm run-in and run-out grooves, under its own document.
 
+> **Note:** Correction, 2026-12-08: one clip accepted for training, Freesound 350323 (uploader thaighaudio), is described in its stage A record as a 1916 Victrola stuck at the end of a 78. The statement above, that all 78 rpm noise held is reserved for evaluation or excluded, does not hold as written, going by that record. The clip stays on the training side. It is in 1,021 of the 67,624 training real-noise pairs of the run of 2026-12-08 (`docs/model-v2-pairs.md`). No one has listened to it.
+
 ## Exclusions
 
 1. **The Aalto gramophone set is not used to train model v2.** None of it is used, including the 929 discs that `benchmark/manifests/aalto_disc_split.json` labels as training noise. Every Aalto segment is cut from a Great 78 Project transfer, and the Great 78 Project offers its collection "for use in research, teaching, and private study only". `docs/model-v2-phase0.md` leaves room for a research-only arm whose model is never shipped; model v2 may be shipped, so it is not that arm.
@@ -75,7 +77,7 @@ How much each source and each uploader contributes to a training pair is decided
 
 ## Limits
 
-- The real training noise is vinyl and other records that pass screening, not 78 rpm shellac. Its spectrum and clicks may differ from those of the 78 transfers that study 2 uses.
+- The real training noise is vinyl and other records that pass screening, not 78 rpm shellac, except one clip described as a 78 (Freesound 350323, see the note under "Deferred: 78-like synthesis"). Its spectrum and clicks may differ from those of the 78 transfers that study 2 uses.
 - Stage A depends on what uploaders wrote. Stage B is one listener.
 - For the 38 clips accepted on 2026-12-04, stage B was not done: no one has listened to them. Music, speech or other sounds that their pages do not mention may be in the training noise, and a model trained on it may learn to remove such sounds as noise.
 - The candidate count is from search result pages only. The accepted duration is not known until screening ends, and it may be much smaller.
