@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import dataclasses
 import hashlib
+import io
 import json
 from collections.abc import Mapping
 from pathlib import Path
@@ -195,6 +196,42 @@ class TestRealNoise:
         with pytest.raises(pairs.PairGenerationError, match="another digest"):
             pairs.load_noise_bank(inputs.noise_dir, inputs.noise_entries, TRAINING)
 
+    def test_a_clip_with_a_sample_that_is_not_finite_is_refused(self, tmp_path: Path) -> None:
+        samples = np.full((3 * NOISE_RATE, 2), 0.01)
+        samples[100, 1] = np.nan
+        path = tmp_path / "nan.wav"
+        sf.write(path, samples, NOISE_RATE, subtype="FLOAT")
+        digest = hashlib.sha256(path.read_bytes()).hexdigest()
+        with pytest.raises(pairs.PairGenerationError, match="not finite"):
+            pairs.read_noise(path, digest)
+
+    def test_a_clip_that_is_a_symlink_is_refused(self, inputs: pairs.Inputs) -> None:
+        target = inputs.noise_dir / "11__alpha__clip.wav"
+        link = inputs.noise_dir.parent / "link.wav"
+        link.symlink_to(target)
+        digest = hashlib.sha256(target.read_bytes()).hexdigest()
+        with pytest.raises(pairs.PairGenerationError, match="not a regular file"):
+            pairs.read_noise(link, digest)
+
+    def test_the_decoded_bytes_are_the_bytes_that_were_hashed(
+        self, inputs: pairs.Inputs, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # Decoding from the path would open the file a second time after the digest check.
+        decoded_from: list[object] = []
+        real_read = pairs.sf.read
+
+        def spy(source: object, *args: object, **kwargs: object) -> object:
+            decoded_from.append(source)
+            return real_read(source, *args, **kwargs)
+
+        monkeypatch.setattr(pairs.sf, "read", spy)
+        entry = inputs.noise_entries[0]
+        pairs.read_noise(inputs.noise_dir / str(entry["file"]), str(entry["sha256"]))
+        assert len(decoded_from) == 1
+        assert isinstance(decoded_from[0], io.BytesIO)
+        path = inputs.noise_dir / str(entry["file"])
+        assert decoded_from[0].getvalue() == path.read_bytes()
+
 
 class TestCleanFrames:
     """The raw files must give the pinned split, and every frame maps to its recording."""
@@ -236,6 +273,15 @@ class TestCleanFrames:
         with pytest.raises(pairs.PairGenerationError, match="not a frame of a split recording"):
             pairs.frames_of(inputs.frames_dir, inputs.split_entries)
 
+    def test_a_frame_with_a_sample_that_is_not_finite_is_refused(self, tmp_path: Path) -> None:
+        samples = np.zeros(pairs.FRAME_LEN, dtype=np.float32)
+        samples[7] = np.inf
+        path = tmp_path / "cnso__one__frame_0000.wav"
+        sf.write(path, samples, RATE, subtype="FLOAT")
+        frame = pairs.Frame(path, "cnso__one.flac", "ab" * 32, 0, TRAINING)
+        with pytest.raises(pairs.PairGenerationError, match="not finite"):
+            pairs.read_frame(frame)
+
     def test_an_existing_frames_directory_is_refused(self, inputs: pairs.Inputs) -> None:
         inputs.frames_dir.mkdir()
         with pytest.raises(pairs.PairGenerationError, match="rebuilt into a new directory"):
@@ -266,11 +312,12 @@ class TestGenerate:
                 assert len(AnalogAudioDataset(generated.root / arm / side)) == count
         assert (generated.root / pairs.RUN_MANIFEST_NAME).is_file()
 
-    def test_a_second_run_writes_the_same_samples_records_and_run_manifest(
+    def test_a_second_run_writes_the_same_samples_records_and_run_settings(
         self, generated: pairs.Inputs, tmp_path: Path
     ) -> None:
         # The WAV files' bytes differ only in the PEAK chunk's time of writing, so the
-        # audio is compared by its samples and every other file by its bytes.
+        # audio is compared by its samples, the listing by its names, the run manifest
+        # without the listing's digest, and every other file by its bytes.
         again = dataclasses.replace(
             generated, frames_dir=tmp_path / "frames_again", root=tmp_path / "pairs_again"
         )
@@ -282,6 +329,17 @@ class TestGenerate:
                 original, _ = sf.read(generated.root / relative, dtype="float32")
                 repeated, _ = sf.read(again.root / relative, dtype="float32")
                 assert original.tobytes() == repeated.tobytes(), relative
+            elif relative.name == pairs.LISTING_NAME:
+                listed = pairs.parse_listing((generated.root / relative).read_bytes())
+                assert set(listed) == set(pairs.parse_listing((again.root / relative).read_bytes()))
+            elif relative.name == pairs.RUN_MANIFEST_NAME:
+                documents = [
+                    json.loads((root / relative).read_text())
+                    for root in (generated.root, again.root)
+                ]
+                for document in documents:
+                    document.pop(pairs.LISTING_FIELD)
+                assert documents[0] == documents[1]
             else:
                 original_bytes = (generated.root / relative).read_bytes()
                 assert original_bytes == (again.root / relative).read_bytes(), relative
@@ -342,9 +400,16 @@ class TestGenerate:
         assert document["checks"][f"{pairs.SYNTHETIC}/{TRAINING}"]["real_pairs"] == 0
 
 
+def _frames(inputs: pairs.Inputs) -> list[pairs.Frame]:
+    """The frames a run was made from."""
+    return pairs.frames_of(inputs.frames_dir, inputs.split_entries)
+
+
 def _check(inputs: pairs.Inputs) -> Mapping[str, object]:
-    """Run the checks on the written pairs."""
-    return pairs.check_pairs(inputs.root, inputs.split_entries, inputs.noise_entries)
+    """Run the checks on the written pairs, against their frames."""
+    return pairs.check_pairs(
+        inputs.root, _frames(inputs), inputs.split_entries, inputs.noise_entries
+    )
 
 
 class TestChecks:
@@ -364,7 +429,7 @@ class TestChecks:
     def test_a_noisy_file_without_its_clean_frame_is_refused(self, generated: pairs.Inputs) -> None:
         clean = next((generated.root / pairs.SYNTHETIC / TRAINING / pairs.CLEAN).iterdir())
         clean.rename(clean.with_name("renamed.wav"))
-        with pytest.raises(pairs.PairGenerationError, match="has no clean frame there"):
+        with pytest.raises(pairs.PairGenerationError, match="does not hold exactly its frames"):
             _check(generated)
 
     def test_a_training_pair_with_a_validation_uploader_is_refused(
@@ -383,7 +448,8 @@ class TestChecks:
         records = _records(generated.root, pairs.SYNTHETIC, TRAINING)
         records[0]["recording"] = "katz__aria.flac"
         _rewrite_records(generated.root, pairs.SYNTHETIC, TRAINING, records)
-        with pytest.raises(pairs.PairGenerationError, match="uses the other side"):
+        # The record no longer agrees with its file's name, which is checked before the sides.
+        with pytest.raises(pairs.PairGenerationError, match="names another frame"):
             _check(generated)
 
     def test_a_mixed_synthetic_file_that_differs_is_refused(self, generated: pairs.Inputs) -> None:
@@ -393,3 +459,127 @@ class TestChecks:
         path.write_bytes(path.read_bytes()[:-4] + b"\x00\x00\x00\x00")
         with pytest.raises(pairs.PairGenerationError, match="differs from synthetic"):
             _check(generated)
+
+    def test_a_clean_copy_replaced_by_another_frame_is_refused(
+        self, generated: pairs.Inputs
+    ) -> None:
+        # Only the names were compared before; a validation frame's audio passed as training.
+        training = generated.root / pairs.SYNTHETIC / TRAINING / pairs.CLEAN
+        validation = generated.root / pairs.SYNTHETIC / VALIDATION / pairs.CLEAN
+        target = training / "cnso__one__frame_0000.wav"
+        target.write_bytes((validation / "katz__aria__frame_0000.wav").read_bytes())
+        with pytest.raises(pairs.PairGenerationError, match="differs from its frame"):
+            _check(generated)
+
+    def test_a_frame_removed_with_its_pairs_and_records_is_refused(
+        self, generated: pairs.Inputs
+    ) -> None:
+        # Each side was compared only with itself, so a consistent removal passed.
+        stem = "katz__aria__frame_0001"
+        for arm in pairs.ARMS:
+            side_dir = generated.root / arm / VALIDATION
+            (side_dir / pairs.CLEAN / f"{stem}.wav").unlink()
+            for variant in range(pairs.VARIANTS):
+                (side_dir / pairs.NOISY / f"{stem}__v{variant:02d}.wav").unlink()
+            kept = [
+                record
+                for record in _records(generated.root, arm, VALIDATION)
+                if not str(record["noisy"]).startswith(stem)
+            ]
+            _rewrite_records(generated.root, arm, VALIDATION, kept)
+        with pytest.raises(pairs.PairGenerationError, match="does not hold exactly its frames"):
+            _check(generated)
+
+    def test_a_record_naming_another_frame_is_refused(self, generated: pairs.Inputs) -> None:
+        records = _records(generated.root, pairs.SYNTHETIC, TRAINING)
+        records[0]["clean_frame"] = "cnso__two__frame_0001.wav"
+        _rewrite_records(generated.root, pairs.SYNTHETIC, TRAINING, records)
+        with pytest.raises(pairs.PairGenerationError, match="names another frame"):
+            _check(generated)
+
+    def test_the_frames_give_the_run_manifests_frame_digest(self, generated: pairs.Inputs) -> None:
+        pairs.check_frame_digest(generated.root, _frames(generated))
+
+    def test_another_frame_digest_in_the_run_manifest_is_refused(
+        self, generated: pairs.Inputs
+    ) -> None:
+        path = generated.root / pairs.RUN_MANIFEST_NAME
+        document = json.loads(path.read_text())
+        document["frame_samples_sha256"] = "0" * 64
+        path.write_text(json.dumps(document))
+        with pytest.raises(pairs.PairGenerationError, match="frame digest"):
+            pairs.check_frame_digest(generated.root, _frames(generated))
+
+    def test_a_run_without_a_run_manifest_is_refused(self, generated: pairs.Inputs) -> None:
+        (generated.root / pairs.RUN_MANIFEST_NAME).unlink()
+        with pytest.raises(pairs.PairGenerationError, match="did not finish"):
+            pairs.check_frame_digest(generated.root, _frames(generated))
+
+
+def _run_sha256(inputs: pairs.Inputs) -> str:
+    """The SHA-256 of a run's manifest."""
+    return hashlib.sha256((inputs.root / pairs.RUN_MANIFEST_NAME).read_bytes()).hexdigest()
+
+
+class TestVerify:
+    """`verify` passes only the files the run wrote, under the run manifest it was given."""
+
+    def test_an_unchanged_run_verifies_every_file_it_wrote(self, generated: pairs.Inputs) -> None:
+        # Per arm: 6 clean frames, 30 noisy files and 2 record files.
+        assert pairs.verify(generated.root, _run_sha256(generated)) == 2 * (6 + 30 + 2)
+
+    def test_the_listing_is_in_shasum_format_for_every_file(self, generated: pairs.Inputs) -> None:
+        listed = pairs.parse_listing((generated.root / pairs.LISTING_NAME).read_bytes())
+        for name, digest in listed.items():
+            assert hashlib.sha256((generated.root / name).read_bytes()).hexdigest() == digest
+
+    def test_a_real_noise_file_replaced_with_silence_is_refused(
+        self, generated: pairs.Inputs
+    ) -> None:
+        # The checks compare only synthetic noisy files byte for byte, so this passed them.
+        records = _records(generated.root, pairs.MIXED, TRAINING)
+        real = next(record for record in records if record["source"] == pairs.REAL)
+        path = generated.root / pairs.MIXED / TRAINING / pairs.NOISY / str(real["noisy"])
+        sf.write(path, np.zeros(pairs.FRAME_LEN, dtype=np.float32), RATE, subtype="FLOAT")
+        _check(generated)
+        with pytest.raises(pairs.PairGenerationError, match="has changed"):
+            pairs.verify(generated.root, _run_sha256(generated))
+
+    def test_an_extra_file_is_refused(self, generated: pairs.Inputs) -> None:
+        (generated.root / pairs.MIXED / TRAINING / "extra.wav").write_bytes(b"x")
+        with pytest.raises(pairs.PairGenerationError, match="extra"):
+            pairs.verify(generated.root, _run_sha256(generated))
+
+    def test_a_missing_file_is_refused(self, generated: pairs.Inputs) -> None:
+        (generated.root / pairs.SYNTHETIC / VALIDATION / pairs.RECORDS_NAME).unlink()
+        with pytest.raises(pairs.PairGenerationError, match="missing"):
+            pairs.verify(generated.root, _run_sha256(generated))
+
+    def test_an_edited_listing_is_refused(self, generated: pairs.Inputs) -> None:
+        path = generated.root / pairs.LISTING_NAME
+        path.write_bytes(path.read_bytes().replace(b"\n", b"\n\n", 1))
+        with pytest.raises(pairs.PairGenerationError, match="not the one the run manifest"):
+            pairs.verify(generated.root, _run_sha256(generated))
+
+    def test_another_run_manifest_than_the_expected_one_is_refused(
+        self, generated: pairs.Inputs
+    ) -> None:
+        with pytest.raises(pairs.PairGenerationError, match="not the expected one"):
+            pairs.verify(generated.root, "0" * 64)
+
+    def test_a_listed_path_outside_the_output_is_refused(self, generated: pairs.Inputs) -> None:
+        # A listing and run manifest changed together, so only the path check can refuse it.
+        listing = generated.root / pairs.LISTING_NAME
+        listing.write_bytes(listing.read_bytes() + b"0" * 64 + b"  ../outside.wav\n")
+        manifest = generated.root / pairs.RUN_MANIFEST_NAME
+        document = json.loads(manifest.read_text())
+        document[pairs.LISTING_FIELD] = hashlib.sha256(listing.read_bytes()).hexdigest()
+        manifest.write_text(json.dumps(document))
+        with pytest.raises(pairs.PairGenerationError, match="unsafe or repeated path"):
+            pairs.verify(generated.root, _run_sha256(generated))
+
+    def test_a_symbolic_link_in_the_output_is_refused(self, generated: pairs.Inputs) -> None:
+        target = generated.root / pairs.SYNTHETIC / TRAINING / pairs.RECORDS_NAME
+        (generated.root / pairs.SYNTHETIC / "link.jsonl").symlink_to(target)
+        with pytest.raises(pairs.PairGenerationError, match="symbolic link"):
+            pairs.verify(generated.root, _run_sha256(generated))

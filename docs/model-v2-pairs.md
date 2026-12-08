@@ -117,6 +117,8 @@ After generation, and before any training:
 
 The results are added to this document.
 
+> **Note:** Changed on 2026-12-08, after the run of that day: the checks were strengthened and a verification step added to `dataset/v2_pairs.py`. Check 1 now compares each side's clean and noisy file names with the frames the run was made from, and each record's frame, recording, index and variant with its file's name. Check 2 now compares every clean copy byte for byte with its frame. `check` also compares the frames' samples with the run manifest's frame digest. A run now writes `files.sha256`, in `shasum` format, the SHA-256 of every file under the output directory except the run manifest and the listing itself (the rebuilt frames directory is not listed), and the run manifest records that listing's digest. `verify` refuses a run unless its run manifest has the expected SHA-256 and the files under the output directory are exactly the listed ones with their listed digests; any other file, such as one a file browser adds, makes it refuse. Pairs are to be read for training only after `verify` passes; `dataset/train.py` does not run it yet. The run of 2026-12-08 was made before these changes and has no listing.
+
 > **Note:** `dataset/train.py` still splits its pair directory at random. The split above takes effect only when the training phase changes `train.py` to read the separate validation directory; until then it is not used.
 
 ## Results of the run on 2026-12-08
