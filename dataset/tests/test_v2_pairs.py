@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import dataclasses
 import hashlib
+import io
 import json
 from collections.abc import Mapping
 from pathlib import Path
@@ -195,6 +196,42 @@ class TestRealNoise:
         with pytest.raises(pairs.PairGenerationError, match="another digest"):
             pairs.load_noise_bank(inputs.noise_dir, inputs.noise_entries, TRAINING)
 
+    def test_a_clip_with_a_sample_that_is_not_finite_is_refused(self, tmp_path: Path) -> None:
+        samples = np.full((3 * NOISE_RATE, 2), 0.01)
+        samples[100, 1] = np.nan
+        path = tmp_path / "nan.wav"
+        sf.write(path, samples, NOISE_RATE, subtype="FLOAT")
+        digest = hashlib.sha256(path.read_bytes()).hexdigest()
+        with pytest.raises(pairs.PairGenerationError, match="not finite"):
+            pairs.read_noise(path, digest)
+
+    def test_a_clip_that_is_a_symlink_is_refused(self, inputs: pairs.Inputs) -> None:
+        target = inputs.noise_dir / "11__alpha__clip.wav"
+        link = inputs.noise_dir.parent / "link.wav"
+        link.symlink_to(target)
+        digest = hashlib.sha256(target.read_bytes()).hexdigest()
+        with pytest.raises(pairs.PairGenerationError, match="not a regular file"):
+            pairs.read_noise(link, digest)
+
+    def test_the_decoded_bytes_are_the_bytes_that_were_hashed(
+        self, inputs: pairs.Inputs, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # Decoding from the path would open the file a second time after the digest check.
+        decoded_from: list[object] = []
+        real_read = pairs.sf.read
+
+        def spy(source: object, *args: object, **kwargs: object) -> object:
+            decoded_from.append(source)
+            return real_read(source, *args, **kwargs)
+
+        monkeypatch.setattr(pairs.sf, "read", spy)
+        entry = inputs.noise_entries[0]
+        pairs.read_noise(inputs.noise_dir / str(entry["file"]), str(entry["sha256"]))
+        assert len(decoded_from) == 1
+        assert isinstance(decoded_from[0], io.BytesIO)
+        path = inputs.noise_dir / str(entry["file"])
+        assert decoded_from[0].getvalue() == path.read_bytes()
+
 
 class TestCleanFrames:
     """The raw files must give the pinned split, and every frame maps to its recording."""
@@ -235,6 +272,15 @@ class TestCleanFrames:
         (inputs.frames_dir / "other__frame_0000.wav").write_bytes(b"")
         with pytest.raises(pairs.PairGenerationError, match="not a frame of a split recording"):
             pairs.frames_of(inputs.frames_dir, inputs.split_entries)
+
+    def test_a_frame_with_a_sample_that_is_not_finite_is_refused(self, tmp_path: Path) -> None:
+        samples = np.zeros(pairs.FRAME_LEN, dtype=np.float32)
+        samples[7] = np.inf
+        path = tmp_path / "cnso__one__frame_0000.wav"
+        sf.write(path, samples, RATE, subtype="FLOAT")
+        frame = pairs.Frame(path, "cnso__one.flac", "ab" * 32, 0, TRAINING)
+        with pytest.raises(pairs.PairGenerationError, match="not finite"):
+            pairs.read_frame(frame)
 
     def test_an_existing_frames_directory_is_refused(self, inputs: pairs.Inputs) -> None:
         inputs.frames_dir.mkdir()

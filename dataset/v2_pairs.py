@@ -49,7 +49,6 @@ import soundfile as sf
 from benchmark.atomic_write import write_atomically
 from benchmark.measurements import v2_clean_split as clean_split
 from benchmark.measurements import vinyl_noise_split as vinyl
-from benchmark.run_preconditions import file_sha256
 from benchmark.training_corpus import TrainingRecording, load_training_manifest
 from dataset.noise import DegradationParams, random_degradation
 from dataset.preprocess import preprocess_directory
@@ -286,14 +285,23 @@ def uploader_weights(entries: Sequence[Mapping[str, object]]) -> dict[str, float
 def read_noise(path: Path, expected_sha256: str) -> Samples:
     """A noise file, its digest checked, as float64 mono at the frame rate.
 
+    The file is read once: the bytes that are hashed are the bytes that are decoded, so the
+    file cannot change between the check and the decode.
+
     Raises:
-        PairGenerationError: If the digest differs or the clip is shorter than one frame.
+        PairGenerationError: If the path is not a regular file, the digest differs, a sample
+            is not finite, or the clip is shorter than one frame.
     """
-    digest = file_sha256(path)
+    if path.is_symlink() or not path.is_file():
+        raise PairGenerationError(f"{path.name} is not a regular file")
+    data = path.read_bytes()
+    digest = hashlib.sha256(data).hexdigest()
     if digest != expected_sha256:
         logger.error("%s has digest %s, the manifest records %s", path, digest, expected_sha256)
         raise PairGenerationError(f"{path.name} has another digest than the noise manifest")
-    samples, rate = sf.read(str(path), dtype="float64", always_2d=True)
+    samples, rate = sf.read(io.BytesIO(data), dtype="float64", always_2d=True)
+    if not np.isfinite(samples).all():
+        raise PairGenerationError(f"{path.name} holds a sample that is not finite")
     mono: Samples = samples.mean(axis=1)
     if rate != RATE:
         mono = librosa.resample(mono, orig_sr=rate, target_sr=RATE)
@@ -455,15 +463,18 @@ def wav_bytes(audio: Audio) -> bytes:
 
 
 def read_frame(frame: Frame) -> tuple[bytes, Audio]:
-    """A frame's bytes and samples, refusing another rate or length.
+    """A frame's bytes and samples, refusing another rate or length, or a non-finite sample.
 
     Raises:
-        PairGenerationError: If the frame is not one frame's length at the frame rate.
+        PairGenerationError: If the frame is not one frame's length at the frame rate, or a
+            sample is not finite.
     """
     data = frame.path.read_bytes()
     audio, rate = sf.read(io.BytesIO(data), dtype="float32")
     if rate != RATE or audio.shape != (FRAME_LEN,):
         raise PairGenerationError(f"{frame.path.name} is not {FRAME_LEN} samples at {RATE} Hz")
+    if not np.isfinite(audio).all():
+        raise PairGenerationError(f"{frame.path.name} holds a sample that is not finite")
     return data, audio
 
 
