@@ -24,6 +24,14 @@ runpy.run_module("dataset.v2_pairs", run_name="__main__")' \
 
 `check --output DIR --frames-dir DIR` reads an existing output back and runs the checks alone,
 against the frames it was made from, and compares the frames with the run manifest's digest.
+`generate` also writes `files.sha256`, the SHA-256 of every file under the output directory
+except the run manifest and the listing itself; the rebuilt frames directory is not listed.
+`verify --output DIR --run-sha256 HEX` checks that the run manifest has the given SHA-256, that
+the listing is the one it records, and that the files under the output directory are exactly
+the listed ones with their listed digests; run it before training reads the pairs. Any other
+file, such as one a file browser adds, makes it refuse. The listing is in `shasum` format, so
+`shasum -a 256 -c files.sha256` in the output directory also checks the listed files. Because of
+the PEAK chunk, the listing and the run manifest's digest of it differ between runs.
 """
 
 from __future__ import annotations
@@ -35,12 +43,13 @@ import io
 import json
 import logging
 import platform
+import re
 import subprocess
 import sys
 from collections import Counter
 from collections.abc import Mapping, Sequence
 from importlib import metadata
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 import librosa
 import numpy as np
@@ -50,6 +59,7 @@ import soundfile as sf
 from benchmark.atomic_write import write_atomically
 from benchmark.measurements import v2_clean_split as clean_split
 from benchmark.measurements import vinyl_noise_split as vinyl
+from benchmark.run_preconditions import file_sha256
 from benchmark.training_corpus import TrainingRecording, load_training_manifest
 from dataset.noise import DegradationParams, random_degradation
 from dataset.preprocess import preprocess_directory
@@ -65,6 +75,7 @@ __all__ = [
     "seed_sequence",
     "synthetic_seed",
     "uploader_weights",
+    "verify",
 ]
 
 logger = logging.getLogger(__name__)
@@ -89,6 +100,9 @@ FRAME_SEPARATOR = "__frame_"
 VARIANT_SEPARATOR = "__v"
 RECORDS_NAME = "pairs.jsonl"
 RUN_MANIFEST_NAME = "run.json"
+LISTING_NAME = "files.sha256"
+LISTING_FIELD = "files_sha256"
+_LISTING_LINE = re.compile(r"([0-9a-f]{64})  ([^\n]+)")
 VERSIONED_PACKAGES = ("numpy", "scipy", "librosa", "soundfile", "soxr")
 
 Audio = npt.NDArray[np.float32]
@@ -697,6 +711,113 @@ def check_pairs(
 
 
 # ---------------------------------------------------------------------------
+# File listing and verification
+# ---------------------------------------------------------------------------
+
+
+def _listed_files(root: Path) -> list[Path]:
+    """Every file under `root` but the run manifest and the listing, in relative path order.
+
+    Raises:
+        PairGenerationError: If an entry is a symbolic link or neither a file nor a directory.
+    """
+    excluded = {root / RUN_MANIFEST_NAME, root / LISTING_NAME}
+    found: list[Path] = []
+    for path in root.rglob("*"):
+        if path.is_symlink():
+            raise PairGenerationError(f"{path.relative_to(root)} is a symbolic link")
+        if path.is_dir() or path in excluded:
+            continue
+        if not path.is_file():
+            raise PairGenerationError(f"{path.relative_to(root)} is not a regular file")
+        found.append(path)
+    return sorted(found, key=lambda path: path.relative_to(root).as_posix())
+
+
+def write_listing(root: Path) -> str:
+    """Write `files.sha256` and return its digest.
+
+    The listing holds, in `shasum` format, the SHA-256 of every file under the output directory
+    except the run manifest and the listing itself. The rebuilt frames directory is not listed.
+
+    Raises:
+        PairGenerationError: If a file cannot be hashed as a regular file.
+    """
+    lines: list[str] = []
+    for path in _listed_files(root):
+        digest = file_sha256(path)
+        if digest is None:
+            raise PairGenerationError(f"{path.relative_to(root)} could not be hashed")
+        lines.append(f"{digest}  {path.relative_to(root).as_posix()}\n")
+    data = "".join(lines).encode()
+    write_atomically(root / LISTING_NAME, data)
+    logger.info("Listed %d files in %s", len(lines), root / LISTING_NAME)
+    return hashlib.sha256(data).hexdigest()
+
+
+def parse_listing(data: bytes) -> dict[str, str]:
+    """A listing's relative paths and digests, refusing a malformed or unsafe line.
+
+    Raises:
+        PairGenerationError: If a line is malformed, a path is absolute or leaves the output,
+            or a path is listed twice.
+    """
+    entries: dict[str, str] = {}
+    for line in data.decode().splitlines():
+        match = _LISTING_LINE.fullmatch(line)
+        if match is None:
+            raise PairGenerationError("the file listing has a malformed line")
+        digest, name = match.groups()
+        parts = PurePosixPath(name).parts
+        if name.startswith("/") or ".." in parts or "." in parts or name in entries:
+            raise PairGenerationError(f"the file listing names an unsafe or repeated path {name}")
+        entries[name] = digest
+    return entries
+
+
+def _read_regular(path: Path) -> bytes:
+    """A regular file's bytes, refusing a symbolic link or a missing file.
+
+    Raises:
+        PairGenerationError: If `path` is a symbolic link or not a regular file.
+    """
+    if path.is_symlink() or not path.is_file():
+        raise PairGenerationError(f"{path} is not a regular file")
+    return path.read_bytes()
+
+
+def verify(root: Path, run_sha256: str) -> int:
+    """Check that a finished run's files are the files it wrote; return how many were checked.
+
+    The run manifest must have the expected digest, the listing the digest the run manifest
+    records, and the files on disk must be exactly the listed ones, each with its listed digest.
+
+    Raises:
+        PairGenerationError: If the run manifest or the listing is not the expected one, or a
+            file is missing, extra or changed.
+    """
+    run_bytes = _read_regular(root / RUN_MANIFEST_NAME)
+    if hashlib.sha256(run_bytes).hexdigest() != run_sha256:
+        raise PairGenerationError("the run manifest is not the expected one")
+    listing = _read_regular(root / LISTING_NAME)
+    if hashlib.sha256(listing).hexdigest() != json.loads(run_bytes).get(LISTING_FIELD):
+        raise PairGenerationError("the file listing is not the one the run manifest records")
+    expected = parse_listing(listing)
+    found = {path.relative_to(root).as_posix(): path for path in _listed_files(root)}
+    if set(found) != set(expected):
+        missing, extra = sorted(set(expected) - set(found)), sorted(set(found) - set(expected))
+        logger.error("Missing %d listed files, %d extra files", len(missing), len(extra))
+        raise PairGenerationError(
+            f"files differ from the listing: missing {missing[:5]}, extra {extra[:5]}"
+        )
+    for name, path in found.items():
+        if file_sha256(path) != expected[name]:
+            raise PairGenerationError(f"{name} has changed since the run wrote it")
+    logger.info("Verified %d files in %s", len(found), root)
+    return len(found)
+
+
+# ---------------------------------------------------------------------------
 # Run
 # ---------------------------------------------------------------------------
 
@@ -731,8 +852,9 @@ def run_manifest(
     noise_entries: Sequence[Mapping[str, object]],
     summary: Mapping[str, object],
     provenance: Mapping[str, object],
+    listing_sha256: str,
 ) -> bytes:
-    """The run manifest's bytes: settings, provenance, inputs, frame counts and the report."""
+    """The run manifest's bytes: settings, provenance, inputs, the listing, counts and report."""
     document = {
         "description": "Model v2 training and validation pairs (docs/model-v2-pairs.md).",
         "settings": {
@@ -750,6 +872,7 @@ def run_manifest(
         "raw_files": {frame.recording: frame.sha256 for frame in frames},
         "noise_files": {str(entry["file"]): entry["sha256"] for entry in noise_entries},
         "frame_samples_sha256": frame_listing_digest(frames, frame_digests),
+        LISTING_FIELD: listing_sha256,
         "checks": dict(summary),
     }
     return (json.dumps(document, indent=1, ensure_ascii=False) + "\n").encode()
@@ -769,7 +892,9 @@ class Inputs:
 
 
 def generate(inputs: Inputs, provenance: Mapping[str, object]) -> dict[str, object]:
-    """Check the inputs, rebuild the frames, write and check the pairs, then the run manifest.
+    """Make a run: check the inputs, rebuild the frames, then write, check and list the pairs.
+
+    The run manifest is written last, after the checks pass and every file is listed.
 
     Raises:
         PairGenerationError: If an output directory exists, or an input, a draw or a check
@@ -788,8 +913,14 @@ def generate(inputs: Inputs, provenance: Mapping[str, object]) -> dict[str, obje
     banks = {side: load_noise_bank(inputs.noise_dir, inputs.noise_entries, side) for side in SIDES}
     digests = write_pairs(inputs.root, frames, banks)
     summary = check_pairs(inputs.root, frames, inputs.split_entries, inputs.noise_entries)
+    listing_sha256 = write_listing(inputs.root)
     document = run_manifest(
-        frames, digests, inputs.noise_entries, {"frames": counts, **summary}, provenance
+        frames,
+        digests,
+        inputs.noise_entries,
+        {"frames": counts, **summary},
+        provenance,
+        listing_sha256,
     )
     write_atomically(inputs.root / RUN_MANIFEST_NAME, document)
     logger.info("Wrote %s", inputs.root / RUN_MANIFEST_NAME)
@@ -815,7 +946,7 @@ def provenance() -> dict[str, object]:
 
 
 def _parser() -> argparse.ArgumentParser:
-    """The command line: `generate` makes a run, `check` checks an existing one."""
+    """The command line: `generate` makes a run, `check` checks one, `verify` rehashes one."""
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0] if __doc__ else None)
     commands = parser.add_subparsers(dest="command", required=True)
     make = commands.add_parser("generate")
@@ -824,13 +955,20 @@ def _parser() -> argparse.ArgumentParser:
     check = commands.add_parser("check")
     for name in ("--output", "--frames-dir"):
         check.add_argument(name, type=Path, required=True)
+    rehash = commands.add_parser("verify")
+    rehash.add_argument("--output", type=Path, required=True)
+    rehash.add_argument("--run-sha256", required=True)
     return parser
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-    """Generate the pairs into new directories, or check pairs already written."""
+    """Generate the pairs into new directories, or check or verify pairs already written."""
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     args = _parser().parse_args(argv)
+    if args.command == "verify":
+        count = verify(args.output, args.run_sha256)
+        print(f"v2_pairs: verified {count} files in {args.output}")
+        return 0
     if args.command == "check":
         split_entries = clean_split.load_manifest()
         frames = frames_of(args.frames_dir, split_entries)

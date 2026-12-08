@@ -312,11 +312,12 @@ class TestGenerate:
                 assert len(AnalogAudioDataset(generated.root / arm / side)) == count
         assert (generated.root / pairs.RUN_MANIFEST_NAME).is_file()
 
-    def test_a_second_run_writes_the_same_samples_records_and_run_manifest(
+    def test_a_second_run_writes_the_same_samples_records_and_run_settings(
         self, generated: pairs.Inputs, tmp_path: Path
     ) -> None:
         # The WAV files' bytes differ only in the PEAK chunk's time of writing, so the
-        # audio is compared by its samples and every other file by its bytes.
+        # audio is compared by its samples, the listing by its names, the run manifest
+        # without the listing's digest, and every other file by its bytes.
         again = dataclasses.replace(
             generated, frames_dir=tmp_path / "frames_again", root=tmp_path / "pairs_again"
         )
@@ -328,6 +329,17 @@ class TestGenerate:
                 original, _ = sf.read(generated.root / relative, dtype="float32")
                 repeated, _ = sf.read(again.root / relative, dtype="float32")
                 assert original.tobytes() == repeated.tobytes(), relative
+            elif relative.name == pairs.LISTING_NAME:
+                listed = pairs.parse_listing((generated.root / relative).read_bytes())
+                assert set(listed) == set(pairs.parse_listing((again.root / relative).read_bytes()))
+            elif relative.name == pairs.RUN_MANIFEST_NAME:
+                documents = [
+                    json.loads((root / relative).read_text())
+                    for root in (generated.root, again.root)
+                ]
+                for document in documents:
+                    document.pop(pairs.LISTING_FIELD)
+                assert documents[0] == documents[1]
             else:
                 original_bytes = (generated.root / relative).read_bytes()
                 assert original_bytes == (again.root / relative).read_bytes(), relative
@@ -502,3 +514,72 @@ class TestChecks:
         (generated.root / pairs.RUN_MANIFEST_NAME).unlink()
         with pytest.raises(pairs.PairGenerationError, match="did not finish"):
             pairs.check_frame_digest(generated.root, _frames(generated))
+
+
+def _run_sha256(inputs: pairs.Inputs) -> str:
+    """The SHA-256 of a run's manifest."""
+    return hashlib.sha256((inputs.root / pairs.RUN_MANIFEST_NAME).read_bytes()).hexdigest()
+
+
+class TestVerify:
+    """`verify` passes only the files the run wrote, under the run manifest it was given."""
+
+    def test_an_unchanged_run_verifies_every_file_it_wrote(self, generated: pairs.Inputs) -> None:
+        # Per arm: 6 clean frames, 30 noisy files and 2 record files.
+        assert pairs.verify(generated.root, _run_sha256(generated)) == 2 * (6 + 30 + 2)
+
+    def test_the_listing_is_in_shasum_format_for_every_file(self, generated: pairs.Inputs) -> None:
+        listed = pairs.parse_listing((generated.root / pairs.LISTING_NAME).read_bytes())
+        for name, digest in listed.items():
+            assert hashlib.sha256((generated.root / name).read_bytes()).hexdigest() == digest
+
+    def test_a_real_noise_file_replaced_with_silence_is_refused(
+        self, generated: pairs.Inputs
+    ) -> None:
+        # The checks compare only synthetic noisy files byte for byte, so this passed them.
+        records = _records(generated.root, pairs.MIXED, TRAINING)
+        real = next(record for record in records if record["source"] == pairs.REAL)
+        path = generated.root / pairs.MIXED / TRAINING / pairs.NOISY / str(real["noisy"])
+        sf.write(path, np.zeros(pairs.FRAME_LEN, dtype=np.float32), RATE, subtype="FLOAT")
+        _check(generated)
+        with pytest.raises(pairs.PairGenerationError, match="has changed"):
+            pairs.verify(generated.root, _run_sha256(generated))
+
+    def test_an_extra_file_is_refused(self, generated: pairs.Inputs) -> None:
+        (generated.root / pairs.MIXED / TRAINING / "extra.wav").write_bytes(b"x")
+        with pytest.raises(pairs.PairGenerationError, match="extra"):
+            pairs.verify(generated.root, _run_sha256(generated))
+
+    def test_a_missing_file_is_refused(self, generated: pairs.Inputs) -> None:
+        (generated.root / pairs.SYNTHETIC / VALIDATION / pairs.RECORDS_NAME).unlink()
+        with pytest.raises(pairs.PairGenerationError, match="missing"):
+            pairs.verify(generated.root, _run_sha256(generated))
+
+    def test_an_edited_listing_is_refused(self, generated: pairs.Inputs) -> None:
+        path = generated.root / pairs.LISTING_NAME
+        path.write_bytes(path.read_bytes().replace(b"\n", b"\n\n", 1))
+        with pytest.raises(pairs.PairGenerationError, match="not the one the run manifest"):
+            pairs.verify(generated.root, _run_sha256(generated))
+
+    def test_another_run_manifest_than_the_expected_one_is_refused(
+        self, generated: pairs.Inputs
+    ) -> None:
+        with pytest.raises(pairs.PairGenerationError, match="not the expected one"):
+            pairs.verify(generated.root, "0" * 64)
+
+    def test_a_listed_path_outside_the_output_is_refused(self, generated: pairs.Inputs) -> None:
+        # A listing and run manifest changed together, so only the path check can refuse it.
+        listing = generated.root / pairs.LISTING_NAME
+        listing.write_bytes(listing.read_bytes() + b"0" * 64 + b"  ../outside.wav\n")
+        manifest = generated.root / pairs.RUN_MANIFEST_NAME
+        document = json.loads(manifest.read_text())
+        document[pairs.LISTING_FIELD] = hashlib.sha256(listing.read_bytes()).hexdigest()
+        manifest.write_text(json.dumps(document))
+        with pytest.raises(pairs.PairGenerationError, match="unsafe or repeated path"):
+            pairs.verify(generated.root, _run_sha256(generated))
+
+    def test_a_symbolic_link_in_the_output_is_refused(self, generated: pairs.Inputs) -> None:
+        target = generated.root / pairs.SYNTHETIC / TRAINING / pairs.RECORDS_NAME
+        (generated.root / pairs.SYNTHETIC / "link.jsonl").symlink_to(target)
+        with pytest.raises(pairs.PairGenerationError, match="symbolic link"):
+            pairs.verify(generated.root, _run_sha256(generated))
