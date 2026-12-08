@@ -22,7 +22,8 @@ runpy.run_module("dataset.v2_pairs", run_name="__main__")' \
 "$PWD" generate --raw-dir data/raw --noise-dir data/noise_freesound_cc0_train \
 --frames-dir data/clean_frames_v2_1 --output data/pairs_v2_1
 
-`check --output DIR` reads an existing output back and runs the checks alone.
+`check --output DIR --frames-dir DIR` reads an existing output back and runs the checks alone,
+against the frames it was made from, and compares the frames with the run manifest's digest.
 """
 
 from __future__ import annotations
@@ -547,35 +548,73 @@ def _names(folder: Path) -> list[str]:
     return sorted(path.name for path in folder.iterdir())
 
 
-def check_counts(root: Path, records: Records) -> None:
-    """Check 1: each arm and side has five noisy files per clean frame, each recorded once.
+def _expected_names(frames: Sequence[Frame], side: str) -> tuple[list[str], list[str]]:
+    """The clean and noisy file names one side must hold, each list sorted."""
+    clean = sorted(frame.path.name for frame in frames if frame.side == side)
+    noisy = sorted(
+        f"{Path(name).stem}{VARIANT_SEPARATOR}{variant:02d}.wav"
+        for name in clean
+        for variant in range(VARIANTS)
+    )
+    return clean, noisy
+
+
+def check_counts(root: Path, records: Records, frames: Sequence[Frame]) -> None:
+    """Check 1: each arm and side holds exactly its frames and their variants, each recorded once.
 
     Raises:
-        PairGenerationError: If a count differs or the records do not name the noisy files.
+        PairGenerationError: If a clean or noisy file is missing or extra, or the records do not
+            name exactly the noisy files.
     """
     for (arm, side), side_records in records.items():
-        clean = _names(root / arm / side / CLEAN)
-        noisy = _names(root / arm / side / NOISY)
-        if len(noisy) != VARIANTS * len(clean) or len(side_records) != len(noisy):
+        clean, noisy = _expected_names(frames, side)
+        if _names(root / arm / side / CLEAN) != clean:
+            raise PairGenerationError(f"{arm}/{side}/{CLEAN} does not hold exactly its frames")
+        if _names(root / arm / side / NOISY) != noisy:
             raise PairGenerationError(f"{arm}/{side} does not hold {VARIANTS} pairs per frame")
         if sorted(str(record["noisy"]) for record in side_records) != noisy:
             raise PairGenerationError(f"{arm}/{side}'s records do not name its noisy files")
 
 
-def check_clean_frames(root: Path) -> None:
-    """Check 2: every noisy file has its clean frame on the same arm and side.
+def _names_agree(record: Record) -> bool:
+    """Whether a record's frame, recording, index and variant agree with its noisy file name."""
+    frame_stem = Path(str(record["clean_frame"])).stem
+    recording_stem, separator, number = frame_stem.rpartition(FRAME_SEPARATOR)
+    variant = record["variant"]
+    if not (separator and number.isdigit() and isinstance(variant, int)):
+        return False
+    return (
+        record["noisy"] == f"{frame_stem}{VARIANT_SEPARATOR}{variant:02d}.wav"
+        and recording_stem == Path(str(record["recording"])).stem
+        and record["frame_index"] == int(number)
+    )
+
+
+def check_record_names(records: Records) -> None:
+    """Check 1, continued: each record's fields name the frame and variant of its own file.
 
     Raises:
-        PairGenerationError: If a noisy file's clean frame is not beside it.
+        PairGenerationError: If a record names another frame, recording, index or variant.
     """
-    for arm in ARMS:
-        for side in SIDES:
-            clean = {Path(name).stem for name in _names(root / arm / side / CLEAN)}
-            for name in _names(root / arm / side / NOISY):
-                stem = Path(name).stem
-                cut = stem.rfind(VARIANT_SEPARATOR)
-                if cut == -1 or stem[:cut] not in clean:
-                    raise PairGenerationError(f"{arm}/{side}/{name} has no clean frame there")
+    for (arm, side), side_records in records.items():
+        for record in side_records:
+            if not _names_agree(record):
+                raise PairGenerationError(f"{arm}/{side}/{record['noisy']} names another frame")
+
+
+def check_clean_frames(root: Path, frames: Sequence[Frame]) -> None:
+    """Check 2: every clean copy, in both arms, is byte-identical to the frame it was copied from.
+
+    Raises:
+        PairGenerationError: If a clean copy differs from its frame.
+    """
+    for frame in frames:
+        data = frame.path.read_bytes()
+        for arm in ARMS:
+            if (root / arm / frame.side / CLEAN / frame.path.name).read_bytes() != data:
+                raise PairGenerationError(
+                    f"{arm}/{frame.side}/{CLEAN}/{frame.path.name} differs from its frame"
+                )
 
 
 def check_sides(
@@ -639,17 +678,19 @@ def report(records: Records) -> dict[str, object]:
 
 def check_pairs(
     root: Path,
+    frames: Sequence[Frame],
     split_entries: Sequence[Mapping[str, object]],
     noise_entries: Sequence[Mapping[str, object]],
 ) -> dict[str, object]:
-    """Run the document's checks on written pairs, in order, and return the report.
+    """Run the document's checks on written pairs against their frames, and return the report.
 
     Raises:
         PairGenerationError: If any of checks 1 to 4 fails.
     """
     records = read_records(root)
-    check_counts(root, records)
-    check_clean_frames(root)
+    check_counts(root, records, frames)
+    check_record_names(records)
+    check_clean_frames(root, frames)
     check_sides(records, split_entries, noise_entries)
     check_shared_synthetic(root, records)
     return report(records)
@@ -660,6 +701,30 @@ def check_pairs(
 # ---------------------------------------------------------------------------
 
 
+def frame_listing_digest(frames: Sequence[Frame], frame_digests: Mapping[str, str]) -> str:
+    """One SHA-256 over the lines `<frame name> <sample digest>`, in the frames' order."""
+    listing = "".join(f"{frame.path.name} {frame_digests[frame.path.name]}\n" for frame in frames)
+    return hashlib.sha256(listing.encode()).hexdigest()
+
+
+def check_frame_digest(root: Path, frames: Sequence[Frame]) -> None:
+    """The frames' samples still give the frame digest the run manifest recorded.
+
+    Raises:
+        PairGenerationError: If there is no run manifest, or the digest differs.
+    """
+    path = root / RUN_MANIFEST_NAME
+    if not path.is_file():
+        raise PairGenerationError(f"{path} does not exist; the run did not finish")
+    recorded = json.loads(path.read_text()).get("frame_samples_sha256")
+    digests = {
+        frame.path.name: hashlib.sha256(read_frame(frame)[1].tobytes()).hexdigest()
+        for frame in frames
+    }
+    if frame_listing_digest(frames, digests) != recorded:
+        raise PairGenerationError("the frames do not give the run manifest's frame digest")
+
+
 def run_manifest(
     frames: Sequence[Frame],
     frame_digests: Mapping[str, str],
@@ -668,7 +733,6 @@ def run_manifest(
     provenance: Mapping[str, object],
 ) -> bytes:
     """The run manifest's bytes: settings, provenance, inputs, frame counts and the report."""
-    listing = "".join(f"{frame.path.name} {frame_digests[frame.path.name]}\n" for frame in frames)
     document = {
         "description": "Model v2 training and validation pairs (docs/model-v2-pairs.md).",
         "settings": {
@@ -685,7 +749,7 @@ def run_manifest(
         "provenance": dict(provenance),
         "raw_files": {frame.recording: frame.sha256 for frame in frames},
         "noise_files": {str(entry["file"]): entry["sha256"] for entry in noise_entries},
-        "frame_samples_sha256": hashlib.sha256(listing.encode()).hexdigest(),
+        "frame_samples_sha256": frame_listing_digest(frames, frame_digests),
         "checks": dict(summary),
     }
     return (json.dumps(document, indent=1, ensure_ascii=False) + "\n").encode()
@@ -723,7 +787,7 @@ def generate(inputs: Inputs, provenance: Mapping[str, object]) -> dict[str, obje
     )
     banks = {side: load_noise_bank(inputs.noise_dir, inputs.noise_entries, side) for side in SIDES}
     digests = write_pairs(inputs.root, frames, banks)
-    summary = check_pairs(inputs.root, inputs.split_entries, inputs.noise_entries)
+    summary = check_pairs(inputs.root, frames, inputs.split_entries, inputs.noise_entries)
     document = run_manifest(
         frames, digests, inputs.noise_entries, {"frames": counts, **summary}, provenance
     )
@@ -758,7 +822,8 @@ def _parser() -> argparse.ArgumentParser:
     for name in ("--raw-dir", "--noise-dir", "--frames-dir", "--output"):
         make.add_argument(name, type=Path, required=True)
     check = commands.add_parser("check")
-    check.add_argument("--output", type=Path, required=True)
+    for name in ("--output", "--frames-dir"):
+        check.add_argument(name, type=Path, required=True)
     return parser
 
 
@@ -767,7 +832,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     args = _parser().parse_args(argv)
     if args.command == "check":
-        summary = check_pairs(args.output, clean_split.load_manifest(), vinyl.load_manifest())
+        split_entries = clean_split.load_manifest()
+        frames = frames_of(args.frames_dir, split_entries)
+        summary = check_pairs(args.output, frames, split_entries, vinyl.load_manifest())
+        check_frame_digest(args.output, frames)
         print(json.dumps(summary, indent=1))
         return 0
     for folder in (args.frames_dir, args.output):

@@ -388,9 +388,16 @@ class TestGenerate:
         assert document["checks"][f"{pairs.SYNTHETIC}/{TRAINING}"]["real_pairs"] == 0
 
 
+def _frames(inputs: pairs.Inputs) -> list[pairs.Frame]:
+    """The frames a run was made from."""
+    return pairs.frames_of(inputs.frames_dir, inputs.split_entries)
+
+
 def _check(inputs: pairs.Inputs) -> Mapping[str, object]:
-    """Run the checks on the written pairs."""
-    return pairs.check_pairs(inputs.root, inputs.split_entries, inputs.noise_entries)
+    """Run the checks on the written pairs, against their frames."""
+    return pairs.check_pairs(
+        inputs.root, _frames(inputs), inputs.split_entries, inputs.noise_entries
+    )
 
 
 class TestChecks:
@@ -410,7 +417,7 @@ class TestChecks:
     def test_a_noisy_file_without_its_clean_frame_is_refused(self, generated: pairs.Inputs) -> None:
         clean = next((generated.root / pairs.SYNTHETIC / TRAINING / pairs.CLEAN).iterdir())
         clean.rename(clean.with_name("renamed.wav"))
-        with pytest.raises(pairs.PairGenerationError, match="has no clean frame there"):
+        with pytest.raises(pairs.PairGenerationError, match="does not hold exactly its frames"):
             _check(generated)
 
     def test_a_training_pair_with_a_validation_uploader_is_refused(
@@ -429,7 +436,8 @@ class TestChecks:
         records = _records(generated.root, pairs.SYNTHETIC, TRAINING)
         records[0]["recording"] = "katz__aria.flac"
         _rewrite_records(generated.root, pairs.SYNTHETIC, TRAINING, records)
-        with pytest.raises(pairs.PairGenerationError, match="uses the other side"):
+        # The record no longer agrees with its file's name, which is checked before the sides.
+        with pytest.raises(pairs.PairGenerationError, match="names another frame"):
             _check(generated)
 
     def test_a_mixed_synthetic_file_that_differs_is_refused(self, generated: pairs.Inputs) -> None:
@@ -439,3 +447,58 @@ class TestChecks:
         path.write_bytes(path.read_bytes()[:-4] + b"\x00\x00\x00\x00")
         with pytest.raises(pairs.PairGenerationError, match="differs from synthetic"):
             _check(generated)
+
+    def test_a_clean_copy_replaced_by_another_frame_is_refused(
+        self, generated: pairs.Inputs
+    ) -> None:
+        # Only the names were compared before; a validation frame's audio passed as training.
+        training = generated.root / pairs.SYNTHETIC / TRAINING / pairs.CLEAN
+        validation = generated.root / pairs.SYNTHETIC / VALIDATION / pairs.CLEAN
+        target = training / "cnso__one__frame_0000.wav"
+        target.write_bytes((validation / "katz__aria__frame_0000.wav").read_bytes())
+        with pytest.raises(pairs.PairGenerationError, match="differs from its frame"):
+            _check(generated)
+
+    def test_a_frame_removed_with_its_pairs_and_records_is_refused(
+        self, generated: pairs.Inputs
+    ) -> None:
+        # Each side was compared only with itself, so a consistent removal passed.
+        stem = "katz__aria__frame_0001"
+        for arm in pairs.ARMS:
+            side_dir = generated.root / arm / VALIDATION
+            (side_dir / pairs.CLEAN / f"{stem}.wav").unlink()
+            for variant in range(pairs.VARIANTS):
+                (side_dir / pairs.NOISY / f"{stem}__v{variant:02d}.wav").unlink()
+            kept = [
+                record
+                for record in _records(generated.root, arm, VALIDATION)
+                if not str(record["noisy"]).startswith(stem)
+            ]
+            _rewrite_records(generated.root, arm, VALIDATION, kept)
+        with pytest.raises(pairs.PairGenerationError, match="does not hold exactly its frames"):
+            _check(generated)
+
+    def test_a_record_naming_another_frame_is_refused(self, generated: pairs.Inputs) -> None:
+        records = _records(generated.root, pairs.SYNTHETIC, TRAINING)
+        records[0]["clean_frame"] = "cnso__two__frame_0001.wav"
+        _rewrite_records(generated.root, pairs.SYNTHETIC, TRAINING, records)
+        with pytest.raises(pairs.PairGenerationError, match="names another frame"):
+            _check(generated)
+
+    def test_the_frames_give_the_run_manifests_frame_digest(self, generated: pairs.Inputs) -> None:
+        pairs.check_frame_digest(generated.root, _frames(generated))
+
+    def test_another_frame_digest_in_the_run_manifest_is_refused(
+        self, generated: pairs.Inputs
+    ) -> None:
+        path = generated.root / pairs.RUN_MANIFEST_NAME
+        document = json.loads(path.read_text())
+        document["frame_samples_sha256"] = "0" * 64
+        path.write_text(json.dumps(document))
+        with pytest.raises(pairs.PairGenerationError, match="frame digest"):
+            pairs.check_frame_digest(generated.root, _frames(generated))
+
+    def test_a_run_without_a_run_manifest_is_refused(self, generated: pairs.Inputs) -> None:
+        (generated.root / pairs.RUN_MANIFEST_NAME).unlink()
+        with pytest.raises(pairs.PairGenerationError, match="did not finish"):
+            pairs.check_frame_digest(generated.root, _frames(generated))
