@@ -7,12 +7,20 @@ Every run writes into a new checkpoint directory and refuses one that exists, so
 replaces a checkpoint already on disk, such as the served checkpoints/final.pt. A resumed run
 reads its checkpoint where it is and also writes into a new directory.
 
+A pair run made by dataset/v2_pairs.py is read with its own validation side: --val-pairs names
+the validation directory, and --verify-root and --run-sha256 name the run, which
+dataset.v2_pairs.verify checks before any pair is read. The SHA-256 is the run manifest's
+recorded one, given on the command line rather than read from the run being checked.
+
 Usage:
     python -m dataset.train --pairs data/pairs/ --checkpoint-dir data/training_runs/a --epochs 100
     python -m dataset.train --pairs data/pairs/ --checkpoint-dir data/training_runs/b \
         --epochs 50 --batch-size 16 --lr-gen 1e-4
     python -m dataset.train --pairs data/pairs/ --checkpoint-dir data/training_runs/c \
         --epochs 100 --resume data/training_runs/b/epoch_0050.pt
+    python -m dataset.train --pairs data/pairs_v2_2/mixed/training \
+        --val-pairs data/pairs_v2_2/mixed/validation --verify-root data/pairs_v2_2 \
+        --run-sha256 <run.json SHA-256> --checkpoint-dir data/training_runs/d --epochs 100
 
 Requires:
     pip install -e ".[dataset]"
@@ -33,13 +41,15 @@ from pathlib import Path
 
 import torch
 import torch.nn as nn
-from torch.utils.data import DataLoader, random_split
+from torch.utils.data import DataLoader, Subset, random_split
 
 # Import OpGAN components from backend
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "backend"))
 from app.models.op_gan import OpGANDiscriminator, OpGANGenerator
 
+from benchmark.atomic_write import write_atomically
 from dataset.torch_dataset import AnalogAudioDataset
+from dataset.v2_pairs import RECORDS_NAME, PairGenerationError, provenance, verify
 
 logger = logging.getLogger(__name__)
 
@@ -73,6 +83,80 @@ def check_outputs(checkpoint_dir: Path, resume_path: Path | None) -> None:
         )
     if resume_path is not None and not resume_path.is_file():
         raise TrainingSetupError(f"{resume_path} is not a checkpoint file to resume from")
+
+
+def check_verified_source(
+    pairs_dir: Path,
+    checkpoint_dir: Path,
+    *,
+    val_pairs_dir: Path | None,
+    val_split: float | None,
+    verify_root: Path | None,
+    run_sha256: str | None,
+) -> None:
+    """Refuse unverified v2 pairs, missing pair directories and paths that cross a run's root.
+
+    Pairs from dataset/v2_pairs.py are read only after `verify` checks their run, so a pair
+    directory holding that run's records file needs the validation directory, the run's root
+    and its SHA-256, which are given together. Both pair directories must be inside the root
+    and the checkpoint directory outside it, because a file written inside would make `verify`
+    refuse the run afterwards.
+
+    Raises:
+        TrainingSetupError: If a pair directory does not exist, a v2 pair directory is given
+            without its run, only some of the three are given, `val_split` is given with a
+            validation directory, or a path is on the wrong side of the run's root.
+    """
+    for path in (pairs_dir, val_pairs_dir):
+        if path is not None and not path.is_dir():
+            raise TrainingSetupError(f"{path} is not a directory of pairs")
+    if val_pairs_dir is None and verify_root is None and run_sha256 is None:
+        if (pairs_dir / RECORDS_NAME).exists() or (pairs_dir / RECORDS_NAME).is_symlink():
+            raise TrainingSetupError(
+                f"{pairs_dir} holds {RECORDS_NAME}, so it is from a v2 pair run, which is read "
+                "only with its validation directory, root and SHA-256 so that it is verified"
+            )
+        return
+    if val_pairs_dir is None or verify_root is None or run_sha256 is None:
+        raise TrainingSetupError(
+            "a validation directory, the run's root and its SHA-256 are given together"
+        )
+    if val_split is not None:
+        raise TrainingSetupError("val_split splits one directory; a validation directory is given")
+    root = verify_root.resolve()
+    for path in (pairs_dir, val_pairs_dir):
+        if not path.resolve().is_relative_to(root):
+            raise TrainingSetupError(f"{path} is not inside the verified run {verify_root}")
+    if pairs_dir.resolve() == val_pairs_dir.resolve():
+        raise TrainingSetupError(f"{pairs_dir} is given for both training and validation")
+    if checkpoint_dir.resolve().is_relative_to(root):
+        raise TrainingSetupError(
+            f"{checkpoint_dir} is inside the verified run {verify_root}, which would then fail verify"
+        )
+
+
+def _datasets(
+    pairs_dir: Path, val_pairs_dir: Path | None, val_split: float | None
+) -> tuple[AnalogAudioDataset | Subset, AnalogAudioDataset | Subset]:
+    """The training and validation datasets: two directories, or one split at random."""
+    dataset = AnalogAudioDataset(pairs_dir)
+    stats = dataset.get_stats()
+    logger.info(
+        "Dataset: %d pairs, %d clean frames, %.1f variants/frame",
+        stats["total_pairs"],
+        stats["clean_frames"],
+        stats["variants_per_frame"],
+    )
+    if val_pairs_dir is not None:
+        return dataset, AnalogAudioDataset(val_pairs_dir)
+    fraction = _DEFAULT_VAL_SPLIT if val_split is None else val_split
+    val_size = int(len(dataset) * fraction)
+    train_dataset, val_dataset = random_split(
+        dataset,
+        [len(dataset) - val_size, val_size],
+        generator=torch.Generator().manual_seed(42),
+    )
+    return train_dataset, val_dataset
 
 
 class OpGANLoss(nn.Module):
@@ -480,9 +564,13 @@ def train(
     batch_size: int = _DEFAULT_BATCH_SIZE,
     lr_gen: float = _DEFAULT_LR_GEN,
     lr_disc: float = _DEFAULT_LR_DISC,
-    val_split: float = _DEFAULT_VAL_SPLIT,
+    val_split: float | None = None,
     resume_path: Path | None = None,
     log_interval: int = _DEFAULT_LOG_INTERVAL,
+    *,
+    val_pairs_dir: Path | None = None,
+    verify_root: Path | None = None,
+    run_sha256: str | None = None,
 ) -> None:
     """Train the OpGAN denoiser.
 
@@ -493,34 +581,39 @@ def train(
         batch_size: Batch size for training.
         lr_gen: Learning rate for generator.
         lr_disc: Learning rate for discriminator.
-        val_split: Fraction of data for validation.
+        val_split: Fraction of `pairs_dir` split off at random for validation (default 0.1);
+            not used with `val_pairs_dir`.
         resume_path: Path to checkpoint to resume from.
         log_interval: Log every N epochs.
+        val_pairs_dir: Separate validation directory inside the verified run.
+        verify_root: Root of the pair run that `verify` checks before any pair is read.
+        run_sha256: The run manifest's expected SHA-256, from outside the run.
 
     Raises:
-        TrainingSetupError: If `checkpoint_dir` exists, `resume_path` is not a file, or the
-            resumed checkpoint has already reached `epochs`. Nothing is written in these cases.
+        TrainingSetupError: If `checkpoint_dir` exists, `resume_path` is not a file, the pair
+            options do not fit together, or the resumed checkpoint has already reached
+            `epochs`. Nothing is written in these cases.
+        PairGenerationError: If `verify` refuses the run. Nothing is written.
     """
     check_outputs(checkpoint_dir, resume_path)
+    check_verified_source(
+        pairs_dir,
+        checkpoint_dir,
+        val_pairs_dir=val_pairs_dir,
+        val_split=val_split,
+        verify_root=verify_root,
+        run_sha256=run_sha256,
+    )
+    run_provenance = {**provenance(), "torch": torch.__version__}
+    verified_files = None
+    if verify_root is not None and run_sha256 is not None:
+        verified_files = verify(verify_root, run_sha256)
+        logger.info("Verified %d files in %s", verified_files, verify_root)
     device = _select_device()
 
     # --- Data ---
-    dataset = AnalogAudioDataset(pairs_dir)
-    stats = dataset.get_stats()
-    logger.info(
-        "Dataset: %d pairs, %d clean frames, %.1f variants/frame",
-        stats["total_pairs"],
-        stats["clean_frames"],
-        stats["variants_per_frame"],
-    )
-
-    val_size = int(len(dataset) * val_split)
-    train_size = len(dataset) - val_size
-    train_dataset, val_dataset = random_split(
-        dataset,
-        [train_size, val_size],
-        generator=torch.Generator().manual_seed(42),
-    )
+    train_dataset, val_dataset = _datasets(pairs_dir, val_pairs_dir, val_split)
+    train_size, val_size = len(train_dataset), len(val_dataset)
 
     # pin_memory only works on CUDA, not MPS or CPU
     use_pin_memory = device.type == "cuda"
@@ -595,26 +688,24 @@ def train(
         "batch_size": batch_size,
         "lr_gen": lr_gen,
         "lr_disc": lr_disc,
-        "val_split": val_split,
+        # the fraction actually split off; None when a validation directory is read
+        "val_split": None
+        if val_pairs_dir is not None
+        else (_DEFAULT_VAL_SPLIT if val_split is None else val_split),
+        "val_pairs_dir": None if val_pairs_dir is None else str(val_pairs_dir),
+        "verify_root": None if verify_root is None else str(verify_root),
+        "run_sha256": run_sha256,
+        "verified_files": verified_files,
+        "resume_path": None if resume_path is None else str(resume_path),
         "train_size": train_size,
         "val_size": val_size,
         "device": str(device),
         "gen_params": gen_params,
         "disc_params": disc_params,
         "mixed_precision": use_amp,
+        "provenance": run_provenance,
     }
-    config_path = checkpoint_dir / "train_config.json"
-    tmp_fd, tmp_path = tempfile.mkstemp(
-        prefix=".train_config.", suffix=".json.tmp", dir=checkpoint_dir
-    )
-    os.close(tmp_fd)
-    try:
-        with open(tmp_path, "w") as f:
-            json.dump(config, f, indent=2)
-        Path(tmp_path).replace(config_path)
-    except BaseException:  # broad: catches Ctrl+C so temp file is removed before re-raising
-        Path(tmp_path).unlink(missing_ok=True)
-        raise
+    write_atomically(checkpoint_dir / "train_config.json", json.dumps(config, indent=2).encode())
 
     logger.info("Starting training for %d epochs (from epoch %d)", epochs, start_epoch)
 
@@ -751,8 +842,26 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument(
         "--val-split",
         type=float,
-        default=_DEFAULT_VAL_SPLIT,
-        help=f"Validation split fraction (default: {_DEFAULT_VAL_SPLIT})",
+        default=None,
+        help=f"Fraction of --pairs split off for validation (default: {_DEFAULT_VAL_SPLIT}); "
+        "not used with --val-pairs",
+    )
+    parser.add_argument(
+        "--val-pairs",
+        type=Path,
+        default=None,
+        help="Separate validation directory inside --verify-root",
+    )
+    parser.add_argument(
+        "--verify-root",
+        type=Path,
+        default=None,
+        help="Root of the v2 pair run to verify before training (needs --run-sha256)",
+    )
+    parser.add_argument(
+        "--run-sha256",
+        default=None,
+        help="Expected SHA-256 of the run's run.json, as recorded outside the run",
     )
     parser.add_argument(
         "--checkpoint-dir",
@@ -782,7 +891,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         parser.error("--batch-size must be positive")
     if args.lr_gen <= 0 or args.lr_disc <= 0:
         parser.error("Learning rates must be positive")
-    if not (0 < args.val_split < 1):
+    if args.val_split is not None and not (0 < args.val_split < 1):
         parser.error("--val-split must be between 0 and 1 (exclusive)")
     if args.log_interval <= 0:
         parser.error("--log-interval must be positive")
@@ -805,8 +914,11 @@ def main(argv: Sequence[str] | None = None) -> int:
             val_split=args.val_split,
             resume_path=args.resume,
             log_interval=args.log_interval,
+            val_pairs_dir=args.val_pairs,
+            verify_root=args.verify_root,
+            run_sha256=args.run_sha256,
         )
-    except TrainingSetupError as e:
+    except (TrainingSetupError, PairGenerationError) as e:
         logger.error("Training refused: %s", e)
         return 1
     return 0
