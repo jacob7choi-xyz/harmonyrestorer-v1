@@ -119,6 +119,69 @@ The results are added to this document.
 
 > **Note:** `dataset/train.py` still splits its pair directory at random. The split above takes effect only when the training phase changes `train.py` to read the separate validation directory; until then it is not used.
 
+## Results of the run on 2026-12-08
+
+The pairs were generated once by `dataset/v2_pairs.py` at commit `f383ffe` with no tracked changes, on darwin_arm64 with Python 3.11.17, numpy 2.3.5, scipy 1.17.1, librosa 0.11.0, soundfile 0.14.0 and soxr 1.1.0. The run manifest (`run.json`) has SHA-256 `d8ba796e70d535194a57a94b95a8797c78ce803a209ad930b43a54661c06ba7f`. The frames and pairs are kept locally and are not in the repository. The figures below are read from the run manifest and the JSON Lines records, except two kinds: the frame counts of `data/clean_frames` were counted from that directory on 2026-12-08, and the reuse figures divide by uploader durations from the noise manifest (`benchmark/manifests/freesound_vinyl_noise.json`).
+
+### Frames
+
+The rebuild gave 29,240 frames, the same total as `data/clean_frames`:
+
+| Performer (artist tag) | Frames rebuilt | Frames in `data/clean_frames` | Side |
+|---|---|---|---|
+| Czech National Symphony Orchestra | 15,079 | 15,080 | Training |
+| Paul Pitman | 6,479 | 6,479 | Training |
+| Musopen String Quartet | 5,450 | 5,450 | Training |
+| Shelley Katz | 2,232 | 2,231 | Validation |
+
+The training side has 27,008 frames and the validation side 2,232 (7.63%). Ten recordings have a different frame count from `data/clean_frames`, and the differences sum to zero:
+
+| Recording | Performer | Frames in `data/clean_frames` | Frames rebuilt |
+|---|---|---|---|
+| Bach, Goldberg Variations, Variation 15 | Shelley Katz | 140 | 141 |
+| Beethoven, Egmont Overture | Czech National Symphony Orchestra | 260 | 259 |
+| Borodin, In the Steppes of Central Asia | Czech National Symphony Orchestra | 206 | 204 |
+| Borodin, String Quartet No. 1, second movement | Czech National Symphony Orchestra | 257 | 256 |
+| Brahms, Symphony No. 1, first movement | Czech National Symphony Orchestra | 446 | 444 |
+| Mendelssohn, Symphony No. 4, first movement | Czech National Symphony Orchestra | 228 | 227 |
+| Schubert, Sonata D. 784, first movement | Paul Pitman | 260 | 259 |
+| Schubert, Sonata D. 845, third movement | Paul Pitman | 231 | 232 |
+| Tchaikovsky, Symphony No. 6, first movement | Czech National Symphony Orchestra | 411 | 414 |
+| Tchaikovsky, Symphony No. 6, third movement | Czech National Symphony Orchestra | 264 | 267 |
+
+The cause of these differences was not examined. The pairs use the rebuilt frames only, and the run manifest records the SHA-256 of each rebuilt frame's samples.
+
+### Checks
+
+Checks 1 to 4 passed. Each arm holds 135,040 training pairs and 11,160 validation pairs, five per frame. The estimate of 135,045 training pairs above assumed the frame counts of `data/clean_frames`.
+
+### Real noise
+
+In `mixed`, 67,624 of 135,040 training pairs (50.08%) and 5,599 of 11,160 validation pairs (50.17%) took real noise. All 26 training uploaders were drawn, from 685 to 4,079 times each. The realised figures and the estimates made before the run:
+
+| Figure | Estimate | Realised |
+|---|---|---|
+| Share of the 5 training uploaders with the most duration (Brokenphono, jupiterr, hardcore scm, yfjesse, sapperlapje) | 29.4% | 29.4% |
+| Reuse of each second of a training uploader's noise | 18 to 132 times | 18.0 to 139.1 times |
+| Validation draws: benfractal, kyles, adambrower | about 44%, 44%, 11% | 43.8%, 44.7%, 11.4% |
+
+Reuse is each uploader's draws times 2 seconds, divided by that uploader's total duration in the noise manifest.
+
+### Samples at the limits
+
+A pair's count is the number of its noisy samples at -1.0 or 1.0 after the clip to [-1, 1], as the run manifest records the definition. It is a count of samples at the limits, which can include a sample that was exactly at a limit before the clip.
+
+| Arm and side | Noise | Pairs | Pairs with any sample at a limit | Samples at a limit | Most in one pair |
+|---|---|---|---|---|---|
+| `synthetic`, training | Synthetic | 135,040 | 927 (0.69%) | 66,490 | 3,464 |
+| `synthetic`, validation | Synthetic | 11,160 | 128 (1.15%) | 9,076 | 1,256 |
+| `mixed`, training | Synthetic | 67,416 | 464 (0.69%) | 35,435 | 3,464 |
+| `mixed`, training | Real | 67,624 | 2,469 (3.65%) | 11,817 | 168 |
+| `mixed`, validation | Synthetic | 5,561 | 63 (1.13%) | 6,578 | 1,256 |
+| `mixed`, validation | Real | 5,599 | 844 (15.07%) | 5,157 | 43 |
+
+Real-noise pairs reached a limit more often than synthetic ones; the pairs that did had fewer samples at a limit on average (4.8 in training and 6.1 in validation, against 76.4 and 104.4 for synthetic noise in `mixed`). These counts are reported, not acted on; no pair was removed.
+
 ## Not decided here
 
 - Whether both arms are trained, and on what compute.
