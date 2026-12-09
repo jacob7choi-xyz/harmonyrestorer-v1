@@ -12,6 +12,13 @@ the validation directory, and --verify-root and --run-sha256 name the run, which
 dataset.v2_pairs.verify checks before any pair is read. The SHA-256 is the run manifest's
 recorded one, given on the command line rather than read from the run being checked.
 
+Each epoch is saved as epoch_NNNN.pt, and then its losses are added to history.jsonl, one line
+per epoch, so the record never names an epoch that has no checkpoint; each checkpoint also holds
+its own epoch's line. best.pt is written when an epoch's selection metric (see
+selection_metric) is the lowest so far, counting the checkpoint a resumed run continues from,
+so a resumed run's directory may hold no best.pt. A resumed run writes its own history.jsonl,
+so selecting across a run's parts reads every part's record.
+
 Usage:
     python -m dataset.train --pairs data/pairs/ --checkpoint-dir data/training_runs/a --epochs 100
     python -m dataset.train --pairs data/pairs/ --checkpoint-dir data/training_runs/b \
@@ -38,7 +45,7 @@ import tempfile
 import time
 from collections import deque
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
 import torch
@@ -63,6 +70,10 @@ _DEFAULT_LR_DISC = 2e-4
 _DEFAULT_VAL_SPLIT = 0.1
 _DEFAULT_LOG_INTERVAL = 10
 _MAX_GRAD_NORM = 1.0
+
+HISTORY_NAME = "history.jsonl"
+# Stored in every checkpoint, so a resume can tell what its best_val_loss measures
+SELECTION_METRIC = "validation_temporal_spectral"
 
 
 class TrainingSetupError(ValueError):
@@ -395,6 +406,7 @@ def _save_checkpoint(
     epoch: int,
     best_val_loss: float,
     scaler: torch.amp.GradScaler | None = None,
+    epoch_record: dict[str, object] | None = None,
 ) -> None:
     """Save a training checkpoint atomically: temp file, flush, fsync, then replace."""
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -405,9 +417,12 @@ def _save_checkpoint(
         "optimizer_g_state_dict": optimizer_g.state_dict(),
         "optimizer_d_state_dict": optimizer_d.state_dict(),
         "best_val_loss": best_val_loss,
+        "selection_metric": SELECTION_METRIC,
     }
     if scaler is not None:
         data["scaler_state_dict"] = scaler.state_dict()
+    if epoch_record is not None:
+        data["epoch_record"] = epoch_record
     tmp_fd, tmp_path = tempfile.mkstemp(prefix=f".{path.stem}.", suffix=".pt.tmp", dir=path.parent)
     try:
         # fsync before the replace, as the atomic-write rule asks. On macOS fsync hands the data
@@ -448,6 +463,15 @@ def _load_checkpoint(
         best_val_loss = checkpoint["best_val_loss"]
     except KeyError as e:
         raise ValueError(f"Corrupt checkpoint {path}, missing key: {e}") from e
+    if checkpoint.get("selection_metric") != SELECTION_METRIC:
+        logger.warning(
+            "%s does not record %s as its selection metric, so its best loss %.4f is not "
+            "compared; best.pt starts again in this run",
+            path,
+            SELECTION_METRIC,
+            best_val_loss,
+        )
+        best_val_loss = float("inf")
     if scaler is not None and "scaler_state_dict" in checkpoint:
         scaler.load_state_dict(checkpoint["scaler_state_dict"])
     logger.info("Resumed from checkpoint: %s (epoch %d, best_val=%.4f)", path, epoch, best_val_loss)
@@ -464,8 +488,11 @@ class _Run:
     optimizer_g: torch.optim.Optimizer
     optimizer_d: torch.optim.Optimizer
     scaler: torch.amp.GradScaler | None
+    history: list[dict[str, object]] = field(default_factory=list)
 
-    def save(self, name: str, epoch: int, best_val_loss: float) -> None:
+    def save(
+        self, name: str, epoch: int, best_val_loss: float, record: dict[str, object] | None = None
+    ) -> None:
         """Save a checkpoint named `name` in the run's directory."""
         _save_checkpoint(
             self.checkpoint_dir / name,
@@ -476,21 +503,60 @@ class _Run:
             epoch,
             best_val_loss,
             scaler=self.scaler,
+            epoch_record=record,
         )
 
 
-def _end_epoch(run: _Run, epoch: int, val_losses: dict[str, float], best_val_loss: float) -> float:
-    """Save best.pt if validation improved, then the epoch's own checkpoint.
+@dataclass(frozen=True)
+class _EpochRecord:
+    """One epoch's line in history.jsonl.
 
-    A checkpoint every epoch means a stopped run loses at most the epoch in progress.
+    The losses are train_epoch's and validate's means of per-batch means. Training drops its
+    short last batch; validation keeps it, so there it counts as much as a full batch. `seconds`
+    runs from the start of training to the end of validation. A NaN loss is written as the bare
+    token NaN, which Python's json reads and strict JSON readers refuse.
+    """
+
+    epoch: int
+    seconds: float
+    train: dict[str, float]
+    validation: dict[str, float]
+    selection_metric: float
+
+
+def selection_metric(val_losses: dict[str, float], criterion: OpGANLoss) -> float:
+    """The checkpoint selection metric of docs/model-v2-evaluation.md.
+
+    The temporal and spectral validation losses, weighted as `criterion` weights them. The
+    adversarial term is left out because it is measured against a discriminator that changes
+    every epoch.
+    """
+    return (
+        criterion.lambda_temporal * val_losses["g_temp"]
+        + criterion.lambda_spectral * val_losses["g_spec"]
+    )
+
+
+def _end_epoch(run: _Run, record: _EpochRecord, best_val_loss: float) -> float:
+    """Save the epoch's checkpoint, then its line in history.jsonl, then best.pt if it improved.
+
+    A checkpoint every epoch means a stopped run loses at most the epoch in progress. The
+    checkpoint holds the epoch's line too, so a stop before the record is rewritten leaves the
+    figures in the checkpoint. A strict comparison keeps the earliest epoch on a tie.
 
     Returns:
-        The best validation loss after this epoch.
+        The lowest selection metric after this epoch.
     """
-    if val_losses["g_total"] < best_val_loss:
-        best_val_loss = val_losses["g_total"]
-        run.save("best.pt", epoch, best_val_loss)
-    run.save(f"epoch_{epoch:04d}.pt", epoch, best_val_loss)
+    line = asdict(record)
+    improved = record.selection_metric < best_val_loss
+    if improved:
+        best_val_loss = record.selection_metric
+    run.save(f"epoch_{record.epoch:04d}.pt", record.epoch, best_val_loss, line)
+    run.history.append(line)
+    text = "".join(json.dumps(entry, sort_keys=True) + "\n" for entry in run.history)
+    write_atomically(run.checkpoint_dir / HISTORY_NAME, text.encode())
+    if improved:
+        run.save("best.pt", record.epoch, best_val_loss, line)
     return best_val_loss
 
 
@@ -769,6 +835,12 @@ def train(
         "gen_params": gen_params,
         "disc_params": disc_params,
         "mixed_precision": use_amp,
+        "selection_metric": {
+            "name": SELECTION_METRIC,
+            "lambda_temporal": criterion.lambda_temporal,
+            "lambda_spectral": criterion.lambda_spectral,
+            "averaging": "mean of per-batch means over the validation side",
+        },
         "seed": seed,
         "provenance": run_provenance,
     }
@@ -820,7 +892,14 @@ def train(
                 val_losses["d_loss"],
             )
 
-        best_val_loss = _end_epoch(run, epoch + 1, val_losses, best_val_loss)
+        record = _EpochRecord(
+            epoch + 1,
+            epoch_time,
+            train_losses,
+            val_losses,
+            selection_metric(val_losses, criterion),
+        )
+        best_val_loss = _end_epoch(run, record, best_val_loss)
 
     run.save("final.pt", epochs, best_val_loss)
 
@@ -834,7 +913,7 @@ def train(
             grad_stats["min_norm"],
         )
 
-    logger.info("Training complete. Best val loss: %.4f", best_val_loss)
+    logger.info("Training complete. Lowest selection metric: %.4f", best_val_loss)
 
 
 def main(argv: Sequence[str] | None = None) -> int:

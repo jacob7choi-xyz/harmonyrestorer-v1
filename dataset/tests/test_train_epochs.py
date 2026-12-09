@@ -262,3 +262,162 @@ class TestCheckpoints:
             )
 
         assert list(target.parent.iterdir()) == []
+
+
+def _history(run: Path) -> list[dict[str, object]]:
+    lines = (run / "history.jsonl").read_text().splitlines()
+    return [json.loads(line) for line in lines]
+
+
+def _load(path: Path) -> dict[str, object]:
+    loaded = torch.load(path, map_location="cpu", weights_only=True)
+    assert isinstance(loaded, dict)
+    return loaded
+
+
+class TestSelection:
+    """best.pt follows the evaluation rule's metric, not the validation total."""
+
+    def test_the_metric_uses_the_criterion_weights_and_leaves_out_the_adversarial_term(
+        self,
+    ) -> None:
+        """lambda_temporal x temporal + lambda_spectral x spectral, whatever the total says."""
+        criterion = train_module.OpGANLoss(lambda_temporal=2, lambda_spectral=3)
+
+        metric = train_module.selection_metric(_losses(99.0, temporal=1.5, spectral=0.5), criterion)
+
+        assert metric == pytest.approx(2 * 1.5 + 3 * 0.5)
+
+    def test_best_follows_the_metric_where_the_total_points_elsewhere(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Epoch 2 has the lowest total; epoch 1 the lowest 10 x temporal + 5 x spectral."""
+        pairs = _pairs(tmp_path / "pairs")
+        run = tmp_path / "run"
+        _script(
+            monkeypatch,
+            [
+                _losses(100.0, temporal=1.0, spectral=1.0),  # metric 15
+                _losses(50.0, temporal=1.5, spectral=1.0),  # metric 20
+                _losses(70.0, temporal=1.2, spectral=1.0),  # metric 17
+            ],
+        )
+
+        train(pairs, run, epochs=3, batch_size=1)
+
+        best = _load(run / "best.pt")
+        assert best["epoch"] == 1
+        assert best["best_val_loss"] == pytest.approx(15.0)
+
+    def test_a_tie_keeps_the_earliest_epoch(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Two epochs with the same metric: best.pt stays at the first."""
+        pairs = _pairs(tmp_path / "pairs")
+        run = tmp_path / "run"
+        _script(
+            monkeypatch,
+            [_losses(100.0, temporal=1.0, spectral=1.0), _losses(50.0, temporal=1.0, spectral=1.0)],
+        )
+
+        train(pairs, run, epochs=2, batch_size=1)
+
+        assert _load(run / "best.pt")["epoch"] == 1
+
+
+class TestHistory:
+    """Every epoch's losses and metric are recorded, after its checkpoint."""
+
+    def test_each_epoch_has_one_line_matching_its_checkpoint(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Three epochs give three lines, and each checkpoint holds its own line."""
+        pairs = _pairs(tmp_path / "pairs")
+        run = tmp_path / "run"
+        validation = [
+            _losses(100.0, temporal=1.0, spectral=1.0),
+            _losses(50.0, temporal=1.5, spectral=1.0),
+            _losses(70.0, temporal=1.2, spectral=1.0),
+        ]
+        _script(monkeypatch, list(validation))
+
+        train(pairs, run, epochs=3, batch_size=1)
+
+        history = _history(run)
+        assert [line["epoch"] for line in history] == [1, 2, 3]
+        assert [line["selection_metric"] for line in history] == pytest.approx([15.0, 20.0, 17.0])
+        assert [line["validation"] for line in history] == validation
+        assert all(line["train"] == _losses(9.0) for line in history)
+        assert all(isinstance(line["seconds"], float) for line in history)
+        for line in history:
+            assert _load(run / f"epoch_{line['epoch']:04d}.pt")["epoch_record"] == line
+        config = json.loads((run / "train_config.json").read_text())
+        assert config["selection_metric"]["lambda_temporal"] == 10
+        assert config["selection_metric"]["lambda_spectral"] == 5
+
+    def test_a_failed_checkpoint_writes_no_line_for_its_epoch(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """If epoch 2's checkpoint cannot be saved, the record stops at epoch 1."""
+        pairs = _pairs(tmp_path / "pairs")
+        run = tmp_path / "run"
+        _script(monkeypatch, [_losses(9.0, temporal=1.0), _losses(9.0, temporal=0.5)])
+        real_save = train_module._save_checkpoint
+
+        def failing_save(path: Path, *args: object, **kwargs: object) -> None:
+            if path.name == "epoch_0002.pt":
+                raise OSError("disk full")
+            real_save(path, *args, **kwargs)  # type: ignore[arg-type]
+
+        monkeypatch.setattr(train_module, "_save_checkpoint", failing_save)
+        with pytest.raises(OSError, match="disk full"):
+            train(pairs, run, epochs=2, batch_size=1)
+
+        assert [line["epoch"] for line in _history(run)] == [1]
+        assert not (run / "epoch_0002.pt").exists()
+        assert _load(run / "best.pt")["epoch"] == 1
+
+
+class TestResumedHistory:
+    """A resumed run records its own epochs and keeps the best it continues from."""
+
+    def test_a_resumed_part_records_only_its_own_epochs(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The part's record starts at its first epoch; a worse epoch writes no best.pt."""
+        pairs = _pairs(tmp_path / "pairs")
+        first, resumed = tmp_path / "run", tmp_path / "run_r1"
+        _script(
+            monkeypatch,
+            [
+                _losses(9.0, temporal=1.0, spectral=1.0),  # metric 15
+                _losses(9.0, temporal=0.8, spectral=1.0),  # metric 13
+                _losses(9.0, temporal=2.0, spectral=1.0),  # metric 25
+            ],
+        )
+        train(pairs, first, epochs=2, batch_size=1)
+
+        train(pairs, resumed, epochs=3, batch_size=1, resume_path=first / "epoch_0002.pt")
+
+        assert [line["epoch"] for line in _history(resumed)] == [3]
+        assert _load(resumed / "epoch_0003.pt")["best_val_loss"] == pytest.approx(13.0)
+        assert not (resumed / "best.pt").exists()
+
+    def test_a_checkpoint_without_the_metric_starts_best_again(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """A checkpoint from before the metric holds a total, which is not compared."""
+        pairs = _pairs(tmp_path / "pairs")
+        first, resumed = tmp_path / "run", tmp_path / "run_r1"
+        _script(monkeypatch, [_losses(9.0), _losses(9.0)])
+        train(pairs, first, epochs=1, batch_size=1)
+        old = _load(first / "epoch_0001.pt")
+        old.pop("selection_metric", None)
+        old.pop("epoch_record", None)
+        old["best_val_loss"] = 0.001  # lower than any metric the next epoch gives
+        torch.save(old, tmp_path / "old.pt")
+
+        train(pairs, resumed, epochs=2, batch_size=1, resume_path=tmp_path / "old.pt")
+
+        assert "does not record validation_temporal_spectral" in caplog.text
+        assert _load(resumed / "best.pt")["epoch"] == 2
