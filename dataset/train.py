@@ -20,7 +20,8 @@ Usage:
         --epochs 100 --resume data/training_runs/b/epoch_0050.pt
     python -m dataset.train --pairs data/pairs_v2_2/mixed/training \
         --val-pairs data/pairs_v2_2/mixed/validation --verify-root data/pairs_v2_2 \
-        --run-sha256 <run.json SHA-256> --checkpoint-dir data/training_runs/d --epochs 100
+        --run-sha256 <run.json SHA-256> --checkpoint-dir data/training_runs/d --epochs 100 \
+        --seed 20261208
 
 Requires:
     pip install -e ".[dataset]"
@@ -133,6 +134,20 @@ def check_verified_source(
         raise TrainingSetupError(
             f"{checkpoint_dir} is inside the verified run {verify_root}, which would then fail verify"
         )
+
+
+def _seed(seed: int | None) -> torch.Generator | None:
+    """Seed torch and return the training loader's own generator; without a seed, do neither.
+
+    torch.manual_seed seeds the CPU generator, which model initialisation draws from because the
+    models are built on the CPU, and in torch 2.14.1 it also seeds the MPS generator. The loader's
+    own generator makes the pair order depend on the seed alone, not on how many draws model
+    building took. Whether a seeded run repeats exactly on MPS has not been tested.
+    """
+    if seed is None:
+        return None
+    torch.manual_seed(seed)
+    return torch.Generator().manual_seed(seed)
 
 
 def _datasets(
@@ -571,6 +586,7 @@ def train(
     val_pairs_dir: Path | None = None,
     verify_root: Path | None = None,
     run_sha256: str | None = None,
+    seed: int | None = None,
 ) -> None:
     """Train the OpGAN denoiser.
 
@@ -588,6 +604,8 @@ def train(
         val_pairs_dir: Separate validation directory inside the verified run.
         verify_root: Root of the pair run that `verify` checks before any pair is read.
         run_sha256: The run manifest's expected SHA-256, from outside the run.
+        seed: Seeds torch before the models are built and the training loader's shuffling.
+            A resumed run seeds again from it; no random state is saved in checkpoints.
 
     Raises:
         TrainingSetupError: If `checkpoint_dir` exists, `resume_path` is not a file, the pair
@@ -610,6 +628,7 @@ def train(
         verified_files = verify(verify_root, run_sha256)
         logger.info("Verified %d files in %s", verified_files, verify_root)
     device = _select_device()
+    loader_generator = _seed(seed)
 
     # --- Data ---
     train_dataset, val_dataset = _datasets(pairs_dir, val_pairs_dir, val_split)
@@ -624,6 +643,7 @@ def train(
         num_workers=2,
         pin_memory=use_pin_memory,
         drop_last=True,
+        generator=loader_generator,
     )
     val_loader = DataLoader(
         val_dataset,
@@ -703,6 +723,7 @@ def train(
         "gen_params": gen_params,
         "disc_params": disc_params,
         "mixed_precision": use_amp,
+        "seed": seed,
         "provenance": run_provenance,
     }
     write_atomically(checkpoint_dir / "train_config.json", json.dumps(config, indent=2).encode())
@@ -876,6 +897,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         help="Resume from this checkpoint file (the run still writes into a new directory)",
     )
     parser.add_argument(
+        "--seed",
+        type=int,
+        default=None,
+        help="Seed for model initialisation and shuffling (default: unseeded)",
+    )
+    parser.add_argument(
         "--log-interval",
         type=int,
         default=_DEFAULT_LOG_INTERVAL,
@@ -895,6 +922,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         parser.error("--val-split must be between 0 and 1 (exclusive)")
     if args.log_interval <= 0:
         parser.error("--log-interval must be positive")
+    if args.seed is not None and args.seed < 0:
+        parser.error("--seed must not be negative")
     if not args.pairs.exists():
         parser.error(f"Pairs directory not found: {args.pairs}")
 
@@ -917,6 +946,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             val_pairs_dir=args.val_pairs,
             verify_root=args.verify_root,
             run_sha256=args.run_sha256,
+            seed=args.seed,
         )
     except (TrainingSetupError, PairGenerationError) as e:
         logger.error("Training refused: %s", e)
