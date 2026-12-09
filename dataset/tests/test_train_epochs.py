@@ -161,3 +161,104 @@ class TestSeed:
 
         assert "--seed must not be negative" in capsys.readouterr().err
         assert not run.exists()
+
+
+def _losses(total: float, temporal: float = 1.0, spectral: float = 1.0) -> dict[str, float]:
+    """One epoch's averaged losses, in the shape train_epoch and validate return."""
+    return {"g_total": total, "g_adv": 0.25, "g_temp": temporal, "g_spec": spectral, "d_loss": 0.5}
+
+
+def _script(
+    monkeypatch: pytest.MonkeyPatch, validation: list[dict[str, float]]
+) -> list[dict[str, float]]:
+    """Stub out the work of each epoch: training returns fixed losses, validation the next ones."""
+    remaining = list(validation)
+    monkeypatch.setattr(train_module, "train_epoch", lambda *_a, **_k: _losses(9.0))
+    monkeypatch.setattr(train_module, "validate", lambda *_a, **_k: remaining.pop(0))
+    return remaining
+
+
+def _epoch_of(path: Path) -> int:
+    epoch = torch.load(path, map_location="cpu", weights_only=True)["epoch"]
+    assert isinstance(epoch, int)
+    return epoch
+
+
+class TestCheckpoints:
+    """Every epoch is saved, and every checkpoint is on disk before it takes its name."""
+
+    def test_every_epoch_has_its_own_checkpoint(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A 3-epoch run leaves epoch_0001.pt to epoch_0003.pt, each at its own epoch."""
+        pairs = _pairs(tmp_path / "pairs")
+        run = tmp_path / "run"
+        _script(monkeypatch, [_losses(3.0), _losses(2.0), _losses(1.0)])
+
+        train(pairs, run, epochs=3, batch_size=1)
+
+        for epoch in (1, 2, 3):
+            assert _epoch_of(run / f"epoch_{epoch:04d}.pt") == epoch
+        assert _epoch_of(run / "final.pt") == 3
+
+    def test_every_checkpoint_is_fsynced_just_before_it_takes_its_name(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Each replace onto a .pt name comes right after an fsync of a non-empty file."""
+        pairs = _pairs(tmp_path / "pairs")
+        run = tmp_path / "run"
+        _script(monkeypatch, [_losses(1.0)])
+        real_fsync, real_replace = train_module.os.fsync, Path.replace
+        events: list[tuple[str, int | str]] = []
+
+        def recording_fsync(fd: int) -> None:
+            events.append(("fsync", train_module.os.fstat(fd).st_size))
+            real_fsync(fd)
+
+        def recording_replace(self: Path, target: Path) -> Path:
+            events.append(("replace", Path(target).name))
+            return real_replace(self, target)
+
+        monkeypatch.setattr(train_module.os, "fsync", recording_fsync)
+        monkeypatch.setattr(Path, "replace", recording_replace)
+        train(pairs, run, epochs=1, batch_size=1)
+
+        checkpoint_replaces = [
+            index
+            for index, (kind, name) in enumerate(events)
+            if kind == "replace" and str(name).endswith(".pt")
+        ]
+        for index in checkpoint_replaces:
+            kind, size = events[index - 1]
+            assert kind == "fsync"
+            assert isinstance(size, int) and size > 0
+        assert {events[index][1] for index in checkpoint_replaces} == {
+            "best.pt",
+            "epoch_0001.pt",
+            "final.pt",
+        }
+
+    def test_a_failed_fsync_leaves_no_checkpoint_and_no_temporary_file(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A checkpoint that could not be made durable is not given its name."""
+        target = tmp_path / "ckpt" / "epoch_0001.pt"
+
+        def failing_fsync(_fd: int) -> None:
+            raise OSError("disk full")
+
+        monkeypatch.setattr(train_module.os, "fsync", failing_fsync)
+        generator = train_module.OpGANGenerator(q=3)
+        discriminator = train_module.OpGANDiscriminator(q=2)
+        with pytest.raises(OSError, match="disk full"):
+            train_module._save_checkpoint(
+                target,
+                generator,
+                discriminator,
+                torch.optim.AdamW(generator.parameters()),
+                torch.optim.AdamW(discriminator.parameters()),
+                1,
+                1.0,
+            )
+
+        assert list(target.parent.iterdir()) == []

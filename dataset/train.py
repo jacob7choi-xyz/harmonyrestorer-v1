@@ -38,6 +38,7 @@ import tempfile
 import time
 from collections import deque
 from collections.abc import Sequence
+from dataclasses import dataclass
 from pathlib import Path
 
 import torch
@@ -395,7 +396,7 @@ def _save_checkpoint(
     best_val_loss: float,
     scaler: torch.amp.GradScaler | None = None,
 ) -> None:
-    """Save training checkpoint atomically via temp file + rename."""
+    """Save a training checkpoint atomically: temp file, flush, fsync, then replace."""
     path.parent.mkdir(parents=True, exist_ok=True)
     data: dict = {
         "epoch": epoch,
@@ -408,9 +409,14 @@ def _save_checkpoint(
     if scaler is not None:
         data["scaler_state_dict"] = scaler.state_dict()
     tmp_fd, tmp_path = tempfile.mkstemp(prefix=f".{path.stem}.", suffix=".pt.tmp", dir=path.parent)
-    os.close(tmp_fd)
     try:
-        torch.save(data, tmp_path)
+        # fsync before the replace, as the atomic-write rule asks. On macOS fsync hands the data
+        # to the drive but does not ask it to flush its cache (F_FULLFSYNC does; see fsync(2)),
+        # and the directory is not fsynced, so a power loss can still lose recent checkpoints.
+        with os.fdopen(tmp_fd, "wb") as handle:
+            torch.save(data, handle)
+            handle.flush()
+            os.fsync(handle.fileno())
         Path(tmp_path).replace(path)
     except BaseException:  # broad: catches Ctrl+C so temp file is removed before re-raising
         Path(tmp_path).unlink(missing_ok=True)
@@ -446,6 +452,46 @@ def _load_checkpoint(
         scaler.load_state_dict(checkpoint["scaler_state_dict"])
     logger.info("Resumed from checkpoint: %s (epoch %d, best_val=%.4f)", path, epoch, best_val_loss)
     return epoch, best_val_loss
+
+
+@dataclass(frozen=True)
+class _Run:
+    """The models and optimizers a run saves, and the directory it saves them into."""
+
+    checkpoint_dir: Path
+    generator: OpGANGenerator
+    discriminator: OpGANDiscriminator
+    optimizer_g: torch.optim.Optimizer
+    optimizer_d: torch.optim.Optimizer
+    scaler: torch.amp.GradScaler | None
+
+    def save(self, name: str, epoch: int, best_val_loss: float) -> None:
+        """Save a checkpoint named `name` in the run's directory."""
+        _save_checkpoint(
+            self.checkpoint_dir / name,
+            self.generator,
+            self.discriminator,
+            self.optimizer_g,
+            self.optimizer_d,
+            epoch,
+            best_val_loss,
+            scaler=self.scaler,
+        )
+
+
+def _end_epoch(run: _Run, epoch: int, val_losses: dict[str, float], best_val_loss: float) -> float:
+    """Save best.pt if validation improved, then the epoch's own checkpoint.
+
+    A checkpoint every epoch means a stopped run loses at most the epoch in progress.
+
+    Returns:
+        The best validation loss after this epoch.
+    """
+    if val_losses["g_total"] < best_val_loss:
+        best_val_loss = val_losses["g_total"]
+        run.save("best.pt", epoch, best_val_loss)
+    run.save(f"epoch_{epoch:04d}.pt", epoch, best_val_loss)
+    return best_val_loss
 
 
 def train_epoch(
@@ -728,6 +774,7 @@ def train(
     }
     write_atomically(checkpoint_dir / "train_config.json", json.dumps(config, indent=2).encode())
 
+    run = _Run(checkpoint_dir, generator, discriminator, optimizer_g, optimizer_d, scaler)
     logger.info("Starting training for %d epochs (from epoch %d)", epochs, start_epoch)
 
     for epoch in range(start_epoch, epochs):
@@ -773,44 +820,9 @@ def train(
                 val_losses["d_loss"],
             )
 
-        # Save best model
-        if val_losses["g_total"] < best_val_loss:
-            best_val_loss = val_losses["g_total"]
-            _save_checkpoint(
-                checkpoint_dir / "best.pt",
-                generator,
-                discriminator,
-                optimizer_g,
-                optimizer_d,
-                epoch + 1,
-                best_val_loss,
-                scaler=scaler,
-            )
+        best_val_loss = _end_epoch(run, epoch + 1, val_losses, best_val_loss)
 
-        # Periodic checkpoint every 10 epochs
-        if (epoch + 1) % 10 == 0:
-            _save_checkpoint(
-                checkpoint_dir / f"epoch_{epoch + 1:04d}.pt",
-                generator,
-                discriminator,
-                optimizer_g,
-                optimizer_d,
-                epoch + 1,
-                best_val_loss,
-                scaler=scaler,
-            )
-
-    # Final save
-    _save_checkpoint(
-        checkpoint_dir / "final.pt",
-        generator,
-        discriminator,
-        optimizer_g,
-        optimizer_d,
-        epochs,
-        best_val_loss,
-        scaler=scaler,
-    )
+    run.save("final.pt", epochs, best_val_loss)
 
     # Log gradient stats
     grad_stats = grad_monitor.get_gradient_stats()
