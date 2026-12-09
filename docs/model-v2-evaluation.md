@@ -1,0 +1,106 @@
+# Model v2: evaluation rule
+
+This document fixes, before any model v2 training run, how each arm's checkpoint is selected, on which recordings and noise model v2 is compared with v1, which comparisons are primary, and what result counts as an arm being better than v1. Compute and training settings are fixed in `docs/model-v2-compute.md`, the pairs in `docs/model-v2-pairs.md` and the noise in `docs/model-v2-noise.md`.
+
+> **Note:** When this document was written on 2026-12-09, no model v2 training run had been made, no recording or noise had been scored with a model v2 checkpoint, and the fresh recordings described below had not been walked. The merge of this document is the timestamp for the rule.
+
+## Why the benchmark's test partition is not v2's test
+
+The benchmark protocol (`docs/benchmark-protocol.md`, "Governance") defines contamination as "test information reaching a system decision, through any channel", and states that a model changed in response to the test results "needs a fresh partition". Read plainly, that applies to model v2:
+
+- The gain-steps measurement was made because two measurements of v1's SI-SNR improvement differed: 6.03 dB (piano) and 5.33 dB (chamber) in the README's results tables from the 2026-11-23 benchmark run, against 1.90 dB in Phase 0 (`docs/model-v2-gain-steps.md`, "Why").
+- The gain-steps measurement found that v1's mean SI-SNR improvement on the demo recordings was 6.04 dB with the benchmark's low-pass and -4.85 dB without it.
+- `docs/model-v2-noise.md` cites that result among what was known when model v2's training was started.
+- Model v2's pairs are made without the low-pass (`docs/model-v2-pairs.md`).
+
+Against this, the gain-steps and Phase 0 measurements scored only demo recordings, which the protocol allows to be auditioned freely; the gain-steps document states that model v2's training work "stays stopped whatever this shows"; and starting v2 was the author's decision rather than the result of a rule. None of these closes the channel the protocol describes, so the 2026-11-23 test partition is treated as not a pristine test of model v2. Its v1 results stand as published.
+
+A second reason applies whatever the reading: the benchmark's degradation applies v1's low-pass to every frame, and in the gain-steps measurement the low-pass step alone accounted for a difference of 10.89 dB between conditions (6.04 against -4.85 dB). Model v2 is trained without it, so a comparison under that degradation favours v1 by construction. It is reported only as a labelled diagnostic.
+
+The demo recordings are development data: the Phase 0 and gain-steps results on them shaped model v2. Comparisons on them are reported as development evidence, not as the test.
+
+## Checkpoint selection
+
+Each arm's checkpoints are compared on the `mixed` arm's validation side (`data/pairs_v2_2/mixed/validation`). Both arms' validation sides hold the same clean frames; on the `mixed` side, 5,599 of the 11,160 pairs carry real noise from uploaders whose clips are not in training (`docs/model-v2-noise.md`, split by uploader). Both arms are therefore selected on one yardstick that includes the kind of noise model v2 is meant for. The case against: the `synthetic` arm is then selected partly on noise it was not trained on.
+
+The selection metric is the validation reconstruction loss, 10 times the temporal L1 loss plus 5 times the spectral loss, as `OpGANLoss` weights them in `dataset/train.py`. It leaves out the adversarial term of `train.py`'s validation total, because that term is measured against a discriminator that changes every epoch. The metric is computed on the whole validation side after every epoch and recorded.
+
+Each arm's result is the checkpoint of the epoch with the lowest selection metric; the earliest such epoch if two are equal. The last epoch's checkpoint is reported beside it. v1's served checkpoint records epoch 100 of a 100-epoch run (`docs/adr/008-checkpoint-release.md`), so it is its run's last epoch; this rule differs on purpose, because v1's validation pairs were not held out by frame or recording (`docs/model-v2-pairs.md`), and model v2's are.
+
+Both selected checkpoints and their SHA-256 digests are recorded in a commit pushed to the repository before any evaluation below is run, so that the order can be checked. Nothing in the evaluation below is used to choose or change a checkpoint.
+
+## The fresh recordings
+
+The evaluation recordings are a fresh partition built from the benchmark's two frozen candidate universes (`benchmark/manifests/universe_solo_piano.json`: 206 candidates from the Internet Archive item `musopen-chopin-complete-works-flac`; `benchmark/manifests/universe_chamber.json`: 80 MusicNet candidates). Model v2's 145 training recordings come from another item, `MusopenCollectionAsFlac`; the walk's digest and duplicate checks against the training corpus are what keep any of them out.
+
+Two walks of these universes ran on 2026-11-23. The run `data/benchmark_runs/20261123T214738Z` (protocol v14) is the benchmark's walk. The earlier run `data/benchmark_runs/20261123T175457Z` (protocol v13) walked the same 96 `solo_piano` candidates with the same outcome counts, and fetched all 80 `chamber` candidates and refused each one with `UNSUPPORTED_CONTAINER`, a check of the file's container made before any decoding; its records hold no decoded digest, sample count or frame count for them.
+
+- **The test reserve.** The v14 walk admitted 6 `solo_piano` recordings from 4 performers and 6 `chamber` recordings from 5 performer groups to `test_reserve`. They were never scored: the systems stage scores only `test` admissions (`benchmark/systems_pipeline.py`, `_scored_admissions`), and on 2026-12-09 none of their identifiers or digests appeared in any JSON or JSON Lines file, or in any file path, under `data/benchmark_systems/20261123T214738Z`. All twelve are taken into the fresh partition. The protocol states that a reserve recording that informs a decision "becomes development data permanently", so this ends their use as replacement test material for v1's benchmark.
+- **A new walk.** A new walk adds recordings until each stratum's fresh partition holds 30, the protocol's N, or its candidates run out. It uses seed 20261209. It excludes every identifier in the v14 walk's audit trail, and every identifier the v13 walk decoded or admitted, so the 42 `chamber` candidates outside the v14 walk's audit trail, which the v13 walk refused by container alone, stay eligible. Otherwise it applies protocol v14's predicates in the order v14's `predicate_order_note` gives, with two changes: the cluster cap of 5 is counted within the fresh partition, including the reserve recordings; and the digest and duplicate checks compare against the training corpus, every admission of the v14 walk, and every earlier admission of the new walk.
+
+Before eligibility rejections, the candidates the new walk may visit allow at most 43 more `solo_piano` recordings from 12 performers and 34 more `chamber` recordings from 18 performer groups under that cap. These are upper bounds: how many are admitted depends on the checks, and a stratum that runs out of candidates below 30 is reported with the number it reached. The walk fetches recordings and so needs a separate approval with its download size. It runs after this document is merged, and no model output on any fresh recording is produced or heard before the selected checkpoints are recorded.
+
+Three of the reserve's `solo_piano` performers (Aya Higuchi, Xuan He and Frank Levy) also recorded demo recordings, which are development data. Different recordings by the same performer share playing, instrument and room; this is a weak link between development data and the fresh partition, not a shared recording, and it is stated here rather than removed.
+
+## The noise
+
+The primary noise is Aalto gramophone noise from discs that no measurement has read: the 58 validation discs and the 929 training discs of Phase 0's disc split (`benchmark/manifests/aalto_disc_split.json`), 987 discs in all, cut and joined as `docs/model-v2-phase0.md` describes for its evaluation discs. Phase 0's split reserved these discs for a research-only training arm; that arm was never built, and taking its noise for evaluation ends that plan unless a later document provides other noise for it. None of the Aalto set is in model v2's training or validation pairs (`docs/model-v2-noise.md`).
+
+The 174 evaluation discs of that split are not used for the primary comparisons. Phase 0 measured v1 on them, and that result is among what was known when model v2 was started, the same kind of link that rules out the benchmark's test partition. On 2026-12-09 the only code that reads Aalto audio was `benchmark/measurements/real_noise_gap.py`, which takes only the evaluation discs; `benchmark/measurements/real_noise_split.py` reads only folder names and `info.csv` to make the split.
+
+The three CC0 Freesound clips of Phase 0 (IDs 341761, 244676 and 481811) were also measured in Phase 0. They are reported, labelled descriptive, and do not enter the rule.
+
+> **Note:** The Great 78 Project offers its collection "for use in research, teaching, and private study only" (`docs/model-v2-phase0.md`). The Aalto noise is used here only to compute evaluation figures, and no audio made from it is published. Whether evaluating a model that may be sold falls within that use is not settled by this document.
+
+## What is measured
+
+Each fresh recording is cut into the benchmark's 2-second frames at 16 kHz, and up to 40 eligible frames are taken at evenly spaced positions, as in Phase 0. Each frame is brought to training level as the systems stage does, and the noise is added at 5, 10, 15 and 20 dB SNR, one excerpt per frame and noise drawn from a generator seeded with 20261209 and the frame's identity, as Phase 0 seeds its draws. v1, the selected `synthetic` checkpoint and the selected `mixed` checkpoint each restore the same mixtures.
+
+Each input and output is scored against the clean frame with the benchmark's `score_output`. Per recording, system and noise, the measurement records the mean over frames and SNRs of:
+
+- the SI-SNR improvement: SI-SNR of the output minus SI-SNR of the mixture, in dB;
+- the log-spectral distance (LSD) of the output.
+
+## Primary comparisons and the rule
+
+There are four primary comparisons: each arm against v1, in each stratum, on the Aalto noise from the 987 discs. For an arm and a stratum:
+
+- The difference for a recording is the arm's mean SI-SNR improvement minus v1's on that recording. The estimate is the mean of these differences over the stratum's recordings.
+- Its interval is a 95% bootstrap interval that resamples performer clusters with replacement, taking every recording of each drawn cluster, with 10,000 iterations and seed 20261209, from the 2.5th to the 97.5th percentile.
+- The same estimate and interval are computed for LSD (the arm's LSD minus v1's; lower LSD is better).
+
+An arm counts as better than v1 on held-out real 78 rpm noise only if, in both strata:
+
+1. its mean SI-SNR improvement difference is at least 1 dB;
+2. that difference's interval lies above zero;
+3. its LSD difference's interval does not lie entirely above zero, so its output is not clearly further from the clean spectrum than v1's.
+
+If a stratum's fresh partition has fewer than 5 performer clusters, the rule is not applied in that stratum and no arm counts as better than v1. With fewer clusters, a cluster bootstrap interval says little about other performers.
+
+> **Note:** The 1 dB margin is a judgement made before any v2 result exists. It is the margin the gain-steps document used for a contributing step. The benchmark protocol itself names no winner; this rule is new, applies only to this comparison, and is reported with its intervals whichever way it falls.
+
+## Reported, but not deciding anything
+
+These are reported with their intervals and labelled descriptive:
+
+- each arm against v1 on the Freesound evaluation clips, and on the 174 Aalto evaluation discs;
+- each arm against v1 on v1's synthetic noise without the low-pass;
+- the `mixed` arm against the `synthetic` arm, on every noise above (the question `docs/model-v2-pairs.md` leaves to this rule);
+- each arm against v1 on clean input, with no noise added, as `docs/v1-clean-input.md` measures v1;
+- each arm and v1 on the six demo recordings, as development evidence;
+- each arm and v1 on the 2026-11-23 test partition under protocol v14's degradation, as a diagnostic that favours v1 by construction;
+- each arm's last-epoch checkpoint beside its selected checkpoint.
+
+No clean-input figure, for v1 or for either arm, is produced or reported until the answers to the v1 clean-input listening check (`docs/v1-clean-input.md`) are recorded.
+
+## Listening
+
+`docs/model-v2-phase0.md` calls the listening study the final judge. As written, the listening study (protocol v2) compares one OpGAN checkpoint with the original and UVR, names no winner, needs at least 15 consenting listeners, and excludes the author from the scored panel. Including model v2 needs a new listening protocol version. Listening is descriptive, comes after training, and does not gate training or the rule above. The v1 clean-input listening check is separate and keeps its own rule.
+
+## What this needs before it can run
+
+- The `train.py` changes `docs/model-v2-compute.md` lists, recording the selection metric every epoch.
+- Measurement code that scores a checkpoint given by path and SHA-256. The existing measurement modules are tied to v1's pinned checkpoint, and the benchmark compares only OpGAN with UVR.
+- The new walk, with its code and its download approved separately.
+
+Each is a separate change with its own plan.
