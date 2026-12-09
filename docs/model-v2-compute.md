@@ -80,6 +80,8 @@ The seed value is arbitrary. The same seed for both arms is meant to give both t
 
 These are made in a separate code change, with tests, before any training run.
 
+> **Note:** Added on 2026-12-09: `dataset/train.py` now makes the three changes. `--seed` seeds torch before the models are built and gives the training loader its own seeded generator; a resumed part seeds again from it, and no random state is saved in checkpoints. Every epoch is saved as `epoch_NNNN.pt`. After each epoch's checkpoint is saved, `history.jsonl` in the run's directory is rewritten with one line per epoch: the training and validation losses, the epoch's seconds, and the evaluation document's selection metric. Each checkpoint also holds its epoch's line. `best.pt` is chosen on that metric. A resumed part writes its own `history.jsonl` and may hold no `best.pt`, so the results document reads every part's record. Each checkpoint is fsynced before it takes its name; on macOS fsync does not ask the drive to flush its own cache, so a power loss can still lose recent checkpoints.
+
 ## Not decided here
 
 - Which validation side selects each arm's checkpoints, and whether the best or the last checkpoint is the arm's result.
