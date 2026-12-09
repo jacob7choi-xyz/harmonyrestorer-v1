@@ -114,8 +114,10 @@ uv run python -m dataset.train --pairs data/pairs/ --checkpoint-dir data/trainin
 
 Training features:
 - CUDA mixed precision (float16) enabled automatically on CUDA GPUs
-- Checkpoints saved to the new directory named by `--checkpoint-dir` (best.pt, every 10 epochs, final.pt). An existing directory is refused, so a run never replaces a checkpoint on disk, such as the served `checkpoints/final.pt`.
-- Resume from a checkpoint into another new directory: `--resume data/training_runs/opgan_1/best.pt --checkpoint-dir data/training_runs/opgan_1b`
+- Checkpoints saved to the new directory named by `--checkpoint-dir`: one every epoch (`epoch_0001.pt` onward), `best.pt` and `final.pt`. `best.pt` is the epoch with the lowest validation selection metric, 10 times the temporal L1 loss plus 5 times the spectral loss. An existing directory is refused, so a run never replaces a checkpoint on disk, such as the served `checkpoints/final.pt`.
+- Every epoch's training and validation losses and its selection metric written to `history.jsonl` in the run's directory, one line per epoch
+- Resume from the latest epoch's checkpoint into another new directory: `--resume data/training_runs/opgan_1/epoch_0042.pt --checkpoint-dir data/training_runs/opgan_1_r1`. `best.pt` may be an earlier epoch, so resuming from it would train the later epochs again. A resumed run writes its own `history.jsonl`.
+- `--seed` seeds model initialisation and the order of the training pairs; without it a run is unseeded
 - Training config saved to `train_config.json` in the run's directory
 
 MPS (Apple Silicon) works but is ~6x slower than a T4. CPU is not practical.
