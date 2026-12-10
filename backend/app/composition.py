@@ -7,7 +7,11 @@ from fastapi import FastAPI
 from app.config import settings
 from app.services.file_store import build_file_store
 from app.services.job_store import build_job_store
-from app.services.rate_limit import build_download_rate_limiter, build_upload_rate_limiter
+from app.services.rate_limit import (
+    build_download_rate_limiter,
+    build_grant_rate_limiter,
+    build_upload_rate_limiter,
+)
 from app.services.upload_grants import build_upload_grants
 
 
@@ -19,6 +23,7 @@ def install_adapters(app: FastAPI) -> None:
     """
     app.state.rate_limiter = build_upload_rate_limiter()
     app.state.download_rate_limiter = build_download_rate_limiter()
+    app.state.grant_rate_limiter = build_grant_rate_limiter()
     app.state.job_store = build_job_store(settings.job_store)
     app.state.file_store = build_file_store(settings.file_store)
     # None unless UPLOAD_GRANTS selects a backend (ADR 011)

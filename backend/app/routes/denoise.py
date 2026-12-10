@@ -294,6 +294,8 @@ class _Upload:
         header: The upload's first bytes, at least enough for demuxer_for.
         size: The upload's size in bytes.
         write_raw: Writes the upload, as received, to the given path and fsyncs it.
+        reservation_size: Upload bytes to reserve in the artifact budget, if not *size*;
+            an upload read from storage reserves the cap (ADR 011, decision 3).
     """
 
     client_ip: str
@@ -302,6 +304,7 @@ class _Upload:
     header: bytes
     size: int
     write_raw: Callable[[Path], Awaitable[None]]
+    reservation_size: int | None = None
 
 
 async def _save_and_decode(
@@ -406,7 +409,8 @@ async def _run_admitted(
     # Engines read only the decoded WAV, never the upload as received
     input_path = settings.upload_dir / f"{job_id}.wav"
     sample_rate = input_sample_rate(settings.denoiser_engine)
-    reservation = _reservation_bytes(upload.size, sample_rate)
+    reserved_upload = upload.size if upload.reservation_size is None else upload.reservation_size
+    reservation = _reservation_bytes(reserved_upload, sample_rate)
     slot_transferred = False
     reservation_made = False
     try:

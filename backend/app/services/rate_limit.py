@@ -119,6 +119,13 @@ def build_upload_rate_limiter() -> RateLimiter:
     )
 
 
+def build_grant_rate_limiter() -> RateLimiter:
+    """Build the upload grant rate limiter, with the upload limit's settings (ADR 011)."""
+    return build_rate_limiter(
+        settings.rate_limiter, settings.rate_limit_max_requests, settings.rate_limit_window_seconds
+    )
+
+
 def build_download_rate_limiter() -> RateLimiter:
     """Build the download rate limiter from the current settings."""
     return build_rate_limiter(
