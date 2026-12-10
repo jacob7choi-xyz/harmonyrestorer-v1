@@ -38,6 +38,22 @@ class JobStatus(BaseModel):
     )
 
 
+class UploadGrantRequest(BaseModel):
+    """The file an upload grant is asked for; only its extension is used."""
+
+    filename: str = Field(min_length=1, max_length=255)
+
+
+class UploadGrantResponse(BaseModel):
+    """A grant to post one file straight to storage (ADR 011)."""
+
+    upload_id: str
+    url: str
+    fields: dict[str, str]
+    expires_in: int
+    max_bytes: int
+
+
 class DenoiseUploadResponse(BaseModel):
     """Response returned when an audio file is uploaded for denoising."""
 

@@ -108,6 +108,27 @@ class TestInspect:
                 grants.inspect(UPLOAD_ID)
 
 
+class TestReadHeader:
+    """read_header returns the object's first bytes with a ranged GET."""
+
+    def test_first_bytes_are_returned(self, client, grants: S3UploadGrants) -> None:  # type: ignore[no-untyped-def]
+        head = b"ID3" + b"\x00" * 61
+        with Stubber(client) as stub:
+            stub.add_response(
+                "get_object",
+                {"Body": StreamingBody(io.BytesIO(head), len(head))},
+                {"Bucket": BUCKET, "Key": KEY, "Range": "bytes=0-63"},
+            )
+            assert grants.read_header(UPLOAD_ID, 64) == head
+            stub.assert_no_pending_responses()
+
+    def test_storage_errors_are_raised(self, client, grants: S3UploadGrants) -> None:  # type: ignore[no-untyped-def]
+        with Stubber(client) as stub:
+            stub.add_client_error("get_object", service_error_code="403", http_status_code=403)
+            with pytest.raises(UploadStoreError):
+                grants.read_header(UPLOAD_ID, 64)
+
+
 class TestFetch:
     """fetch streams the object to a file under a hard byte cap."""
 

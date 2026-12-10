@@ -76,6 +76,10 @@ class UploadGrants(Protocol):
         """Return the uploaded object's size, extension and age, or None if absent."""
         ...
 
+    def read_header(self, upload_id: str, count: int) -> bytes:
+        """Return at most the object's first *count* bytes."""
+        ...
+
     def fetch(self, upload_id: str, destination: Path, max_bytes: int) -> None:
         """Write the object to *destination*, refusing more than *max_bytes* bytes."""
         ...
@@ -129,6 +133,22 @@ class S3UploadGrants:
             extension=head.get("Metadata", {}).get(_EXTENSION_METADATA),
             last_modified=head["LastModified"],
         )
+
+    def read_header(self, upload_id: str, count: int) -> bytes:
+        """Return at most the object's first *count* bytes, with a ranged GET."""
+        try:
+            response = self._client.get_object(
+                Bucket=self.bucket, Key=_key(upload_id), Range=f"bytes=0-{count - 1}"
+            )
+        except self._client.exceptions.ClientError as err:
+            raise UploadStoreError(f"Could not read upload {upload_id}") from err
+        body = response["Body"]
+        try:
+            # S3 may ignore a range it cannot satisfy and send more; keep only what was asked
+            data: bytes = body.read(count)
+        finally:
+            body.close()
+        return data
 
     def fetch(self, upload_id: str, destination: Path, max_bytes: int) -> None:
         """Stream the object into *destination* and fsync it, stopping past *max_bytes*."""
