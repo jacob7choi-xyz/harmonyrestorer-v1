@@ -1,5 +1,12 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
-import { uploadAudio, getJobStatus, getDownloadUrl, pollUntilDone, HttpError } from '../client'
+import {
+  uploadAudio,
+  uploadAudioViaGrant,
+  getJobStatus,
+  getDownloadUrl,
+  pollUntilDone,
+  HttpError,
+} from '../client'
 
 vi.stubEnv('VITE_API_URL', '/api/v1')
 
@@ -547,5 +554,101 @@ describe('pollUntilDone on HTTP 429', () => {
     expect(error).toBeInstanceOf(DOMException)
     expect((error as DOMException).name).toBe('AbortError')
     expect(globalThis.fetch).toHaveBeenCalledTimes(1)
+  })
+})
+
+describe('uploadAudioViaGrant', () => {
+  const grant = {
+    upload_id: 'u-1',
+    url: 'https://harmony-uploads.s3.amazonaws.com/',
+    fields: { key: 'uploads/u-1', 'x-amz-meta-ext': '.wav', policy: 'p', 'x-amz-signature': 's' },
+    expires_in: 300,
+    max_bytes: 50 * 1024 * 1024,
+  }
+  const started = { job_id: 'j-1', status: 'completed', message: 'Denoising complete' }
+
+  function json(data: unknown, ok = true, status = 200): object {
+    return { ok, status, json: () => Promise.resolve(data), text: () => Promise.resolve('') }
+  }
+
+  function xml(body: string, status: number): object {
+    return { ok: false, status, json: () => Promise.reject(new Error('xml')), text: () => Promise.resolve(body) }
+  }
+
+  beforeEach(() => {
+    vi.restoreAllMocks()
+  })
+
+  it('asks for a grant, posts the file to storage, then starts the job', async () => {
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(json(grant))
+      .mockResolvedValueOnce({ ok: true, status: 204 })
+      .mockResolvedValueOnce(json(started))
+    globalThis.fetch = fetchMock
+    const file = new File(['audio data'], 'Primrose.mp3', { type: 'audio/mpeg' })
+    const controller = new AbortController()
+
+    const result = await uploadAudioViaGrant(file, controller.signal)
+
+    expect(result).toEqual(started)
+    expect(fetchMock).toHaveBeenCalledTimes(3)
+    const [grantUrl, grantInit] = fetchMock.mock.calls[0]
+    expect(grantUrl).toBe('/api/v1/uploads')
+    expect(grantInit.method).toBe('POST')
+    expect(JSON.parse(grantInit.body)).toEqual({ filename: 'Primrose.mp3' })
+    const [storageUrl, storageInit] = fetchMock.mock.calls[1]
+    expect(storageUrl).toBe(grant.url)
+    expect(storageInit.method).toBe('POST')
+    const form = storageInit.body as FormData
+    // S3 reads the policy fields first; the file must be the last field
+    expect([...form.keys()]).toEqual([...Object.keys(grant.fields), 'file'])
+    expect(form.get('file')).toBe(file)
+    const [startUrl, startInit] = fetchMock.mock.calls[2]
+    expect(startUrl).toBe('/api/v1/uploads/u-1/denoise')
+    expect(startInit.method).toBe('POST')
+    for (const [, init] of fetchMock.mock.calls) {
+      expect(init.signal).toBe(controller.signal)
+    }
+  })
+
+  it('shows the backend reason when the grant is refused, and posts nothing', async () => {
+    const fetchMock = vi.fn().mockResolvedValueOnce(json({ detail: 'Unsupported format: .txt' }, false, 400))
+    globalThis.fetch = fetchMock
+    const file = new File(['x'], 'notes.txt', { type: 'text/plain' })
+
+    await expect(uploadAudioViaGrant(file)).rejects.toThrow('Unsupported format: .txt')
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+  })
+
+  it('names the size limit when storage refuses the file as too large', async () => {
+    globalThis.fetch = vi
+      .fn()
+      .mockResolvedValueOnce(json(grant))
+      .mockResolvedValueOnce(xml('<Error><Code>EntityTooLarge</Code></Error>', 400))
+    const file = new File(['x'], 'big.wav', { type: 'audio/wav' })
+
+    await expect(uploadAudioViaGrant(file)).rejects.toThrow('File too large (max 50 MB)')
+  })
+
+  it('reports any other storage refusal as a failed upload', async () => {
+    globalThis.fetch = vi
+      .fn()
+      .mockResolvedValueOnce(json(grant))
+      .mockResolvedValueOnce(xml('<Error><Code>AccessDenied</Code></Error>', 403))
+    const file = new File(['x'], 'a.wav', { type: 'audio/wav' })
+
+    await expect(uploadAudioViaGrant(file)).rejects.toThrow('Upload to storage failed')
+  })
+
+  it('shows the backend reason when the start is refused', async () => {
+    globalThis.fetch = vi
+      .fn()
+      .mockResolvedValueOnce(json(grant))
+      .mockResolvedValueOnce({ ok: true, status: 204 })
+      .mockResolvedValueOnce(json({ detail: 'Upload expired. Upload the file again.' }, false, 410))
+    const file = new File(['x'], 'a.wav', { type: 'audio/wav' })
+
+    await expect(uploadAudioViaGrant(file)).rejects.toThrow('Upload expired. Upload the file again.')
   })
 })

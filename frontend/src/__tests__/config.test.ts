@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest'
-import { parseMaxUploadMb, MAX_UPLOAD_MB, MAX_UPLOAD_BYTES } from '../config'
+import { parseMaxUploadMb, parseUploadMode, MAX_UPLOAD_MB, MAX_UPLOAD_BYTES } from '../config'
 
 describe('parseMaxUploadMb', () => {
   it('defaults to 50 when the setting is unset', () => {
@@ -28,4 +28,21 @@ describe('upload limit exports', () => {
   it('counts a MB as 1024 * 1024 bytes', () => {
     expect(MAX_UPLOAD_BYTES).toBe(MAX_UPLOAD_MB * 1024 * 1024)
   })
+})
+
+describe('parseUploadMode', () => {
+  it('uploads directly when the setting is unset', () => {
+    expect(parseUploadMode(undefined)).toBe('direct')
+  })
+
+  it('uploads through a grant only for the exact value "grant"', () => {
+    expect(parseUploadMode('grant')).toBe('grant')
+  })
+
+  it.each([['empty', ''], ['upper case', 'GRANT'], ['other value', 's3'], ['whitespace', ' grant']])(
+    'uploads directly for any other value (%s)',
+    (_label, raw) => {
+      expect(parseUploadMode(raw)).toBe('direct')
+    },
+  )
 })
