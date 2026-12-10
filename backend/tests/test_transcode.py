@@ -8,6 +8,7 @@ from pathlib import Path
 
 import pytest
 from app.services.transcode import (
+    _ENCODER_ARGS,
     _TRANSCODE_SLOTS,
     DOWNLOAD_FORMATS,
     TranscodeBusyError,
@@ -279,6 +280,31 @@ class TestTranscodeAdmission:
 
         assert captured and captured[0].count("-threads") == 2
 
+    @pytest.mark.parametrize(
+        ("fmt", "encoder_args"),
+        [
+            ("mp3", ["-c:a", "libmp3lame", "-b:a", "128k"]),
+            ("ogg", ["-c:a", "libvorbis", "-q:a", "10"]),
+            ("m4a", ["-c:a", "aac"]),
+            ("flac", ["-c:a", "flac"]),
+        ],
+    )
+    def test_each_format_names_its_encoder(
+        self, wav_file, monkeypatch, fmt: str, encoder_args: list[str]
+    ) -> None:
+        """The encoder and its setting are named, so no ffmpeg build picks its own default."""
+        captured: list[list[str]] = []
+
+        def fake_run(argv, **kwargs):  # type: ignore[no-untyped-def]
+            captured.append(list(argv))
+            Path(argv[-1]).write_bytes(b"encoded")
+            return subprocess.CompletedProcess(argv, 0, stdout=b"", stderr=b"")
+
+        monkeypatch.setattr(subprocess, "run", fake_run)
+        transcode_output(wav_file, fmt)
+
+        assert captured[0][-1 - len(encoder_args) : -1] == encoder_args
+
     def test_ffmpeg_does_not_read_stdin(self, wav_file, monkeypatch) -> None:
         """ffmpeg is told not to read stdin and is given none, as the upload decode is."""
         captured: list[tuple[list[str], dict]] = []
@@ -306,7 +332,54 @@ def test_real_ffmpeg_roundtrip(tmp_path) -> None:
     tone = (0.1 * np.sin(np.linspace(0, 440 * 2 * np.pi, 16000))).astype("float32")
     sf.write(wav, tone, 16000)
 
+    available = _encoders()
     for fmt in DOWNLOAD_FORMATS:
+        # A build without a named encoder refuses that format; the per-format test below
+        # reports it as skipped
+        if fmt != "wav" and _ENCODER_ARGS[fmt][1] not in available:
+            continue
         out = transcode_output(wav, fmt)
         assert out.exists()
         assert out.stat().st_size > 0
+
+
+def _encoders() -> str:
+    """The encoder list of the ffmpeg on PATH."""
+    run = subprocess.run(["ffmpeg", "-hide_banner", "-encoders"], capture_output=True, text=True)
+    return run.stdout
+
+
+def _audio_stream(path: Path) -> str:
+    """ffmpeg's description of the file's audio stream, e.g. "Audio: mp3, 16000 Hz, mono"."""
+    run = subprocess.run(
+        ["ffmpeg", "-hide_banner", "-i", str(path)], capture_output=True, text=True
+    )
+    return next(line for line in run.stderr.splitlines() if "Audio:" in line)
+
+
+@pytest.mark.skipif(shutil.which("ffmpeg") is None, reason="ffmpeg not installed")
+@pytest.mark.parametrize(
+    ("fmt", "encoder", "expected"),
+    [
+        ("mp3", "libmp3lame", ["Audio: mp3", "128 kb/s"]),
+        ("ogg", "libvorbis", ["Audio: vorbis"]),
+        ("m4a", " aac ", ["Audio: aac"]),
+        ("flac", " flac ", ["Audio: flac"]),
+    ],
+)
+def test_real_ffmpeg_output_is_the_named_codec_at_16_khz_mono(
+    tmp_path, fmt: str, encoder: str, expected: list[str]
+) -> None:
+    """Each format comes out as its named codec, 16 kHz mono, with MP3 at 128 kb/s."""
+    import numpy as np
+    import soundfile as sf
+
+    if encoder not in _encoders():
+        pytest.skip(f"this ffmpeg build has no {encoder.strip()} encoder")
+    wav = tmp_path / "real_denoised.wav"
+    rng = np.random.default_rng(0)
+    sf.write(wav, (0.1 * rng.standard_normal(16000 * 3)).astype("float32"), 16000)
+
+    stream = _audio_stream(transcode_output(wav, fmt))
+    for part in [*expected, "16000 Hz", "mono"]:
+        assert part in stream
