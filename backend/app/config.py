@@ -1,6 +1,7 @@
 """Application settings loaded from environment variables."""
 
 import os
+import re
 from enum import StrEnum
 from functools import lru_cache
 from pathlib import Path
@@ -46,6 +47,20 @@ class FileStoreBackend(StrEnum):
     """Where job result files are kept, selected with FILE_STORE."""
 
     LOCAL = "local"
+
+
+class UploadGrantsBackend(StrEnum):
+    """Whether uploads may go straight to storage through grants (ADR 011), UPLOAD_GRANTS."""
+
+    NONE = "none"
+    S3 = "s3"
+
+
+# Lower-case letters, digits and inner hyphens, 3 to 63 characters. S3 also allows dots,
+# but a dotted name does not match the wildcard certificate of virtual-hosted URLs, so
+# dots are refused here.
+_UPLOAD_BUCKET_NAME = re.compile(r"[a-z0-9][a-z0-9-]{1,61}[a-z0-9]")
+_UPLOAD_GRANT_SECONDS_RANGE = (60, 900)
 
 
 # UVR model names checked to run here. UVR-DeNoise ran end to end in images built from
@@ -226,6 +241,7 @@ class Settings:
         self.max_artifact_bytes = int(os.getenv("MAX_ARTIFACT_BYTES", str(1536 * 1024 * 1024)))
         if self.max_artifact_bytes < 1:
             raise ValueError("MAX_ARTIFACT_BYTES must be at least 1")
+        self._load_upload_grants()
 
         # Server
         self.log_level = os.getenv("LOG_LEVEL", "INFO").strip().upper()
@@ -243,6 +259,38 @@ class Settings:
         # Ensure directories exist
         self.upload_dir.mkdir(parents=True, exist_ok=True)
         self.processed_dir.mkdir(parents=True, exist_ok=True)
+
+    def _load_upload_grants(self) -> None:
+        """Read UPLOAD_GRANTS, UPLOAD_BUCKET and the grant windows (ADR 011).
+
+        Raises:
+            ValueError: If a value is unknown or out of range, or s3 has no valid bucket.
+        """
+        mode = os.getenv("UPLOAD_GRANTS", UploadGrantsBackend.NONE)
+        try:
+            # Exact match on the value; case is not normalized
+            self.upload_grants = UploadGrantsBackend(mode)
+        except ValueError as e:
+            raise ValueError(
+                f"Invalid UPLOAD_GRANTS={mode!r}, "
+                f"must be one of {sorted(member.value for member in UploadGrantsBackend)}"
+            ) from e
+        bucket = os.getenv("UPLOAD_BUCKET") or None
+        if self.upload_grants is UploadGrantsBackend.S3 and bucket is None:
+            raise ValueError("UPLOAD_BUCKET is required when UPLOAD_GRANTS=s3")
+        if bucket is not None and not _UPLOAD_BUCKET_NAME.fullmatch(bucket):
+            raise ValueError(
+                f"Invalid UPLOAD_BUCKET={bucket!r}: lower-case letters, digits and inner "
+                "hyphens, 3 to 63 characters"
+            )
+        self.upload_bucket: str | None = bucket
+        low, high = _UPLOAD_GRANT_SECONDS_RANGE
+        self.upload_grant_seconds = int(os.getenv("UPLOAD_GRANT_SECONDS", "300"))
+        if not low <= self.upload_grant_seconds <= high:
+            raise ValueError(f"UPLOAD_GRANT_SECONDS must be between {low} and {high}")
+        self.upload_start_seconds = int(os.getenv("UPLOAD_START_SECONDS", "900"))
+        if self.upload_start_seconds < self.upload_grant_seconds:
+            raise ValueError("UPLOAD_START_SECONDS must be at least UPLOAD_GRANT_SECONDS")
 
 
 @lru_cache
