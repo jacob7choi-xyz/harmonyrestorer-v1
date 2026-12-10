@@ -39,6 +39,7 @@ from __future__ import annotations
 import argparse
 import json
 import logging
+import math
 import os
 import sys
 import tempfile
@@ -355,19 +356,30 @@ class GradientHealthMonitor:
                     self.max_grad_norm,
                 )
 
+        if self._warn_on_unusual_norm(total_norm, model_name):
+            self.gradient_history.append({"step": self.step_count, "total_norm": total_norm})
+        return total_norm
+
+    def _warn_on_unusual_norm(self, total_norm: float, model_name: str) -> bool:
+        """Warn on a non-finite, very large or very small norm; return whether it is finite.
+
+        NaN fails every comparison, so a non-finite norm is checked first. Under CUDA mixed
+        precision the gradient scaler skips the optimizer step for it; without the scaler the
+        step is not skipped. It is kept out of the history, so the stats stay finite.
+        """
+        if not math.isfinite(total_norm):
+            logger.warning(
+                "Non-finite gradient norm (%s) at %s step %d",
+                total_norm,
+                model_name,
+                self.step_count,
+            )
+            return False
         if total_norm > 1000:
             logger.warning("Very large gradients detected: %.2e", total_norm)
         elif total_norm < 1e-8:
             logger.warning("Very small gradients detected: %.2e", total_norm)
-
-        self.gradient_history.append(
-            {
-                "step": self.step_count,
-                "total_norm": total_norm,
-            }
-        )
-
-        return total_norm
+        return True
 
     def get_gradient_stats(self) -> dict[str, float]:
         """Return summary statistics over gradient history."""
