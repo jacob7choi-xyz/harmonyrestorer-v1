@@ -194,6 +194,8 @@ Measured on 2026-11-07 and 2026-11-08 (UTC) from the function's CloudWatch logs:
 
 Stage 2 would lift the limits above by adding adapters behind ADR 010's ports: a `FileStore` on S3 that issues upload and download grants, so files no longer pass through the function, and a `JobStore` on DynamoDB with atomic caps and conditional state changes, plus a request limit shared across environments. ADR 010's rules apply: no networked `JobStore` before a `FileStore` that issues grants and keeps results every instance can read, and a rule, not yet written, for jobs left in PROCESSING. Stage 2 gets its own record.
 
+> **Note:** Added on 2026-12-09: ADR 011 (proposed) records the upload part of stage 2: uploads through short-lived S3 grants, which would raise decision 8's 4 MiB limit to 50 MiB once its acceptance tests pass. Download grants and a shared `JobStore` are not part of it.
+
 ## Open Questions
 
 - Whether a function URL request carries `X-Forwarded-For`; precondition 1 checks the identity either way.
