@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import os
+import sys
 from pathlib import Path
 from unittest.mock import Mock
 
@@ -9,6 +11,7 @@ import numpy as np
 import pytest
 import soundfile as sf
 
+from dataset import infer_uvr
 from dataset.infer_uvr import (
     _DENOISED_MARKER,
     _TARGET_SR,
@@ -208,6 +211,34 @@ class TestRestoreFile:
         # Leftover should be gone (temp dir is cleared then repopulated by separator)
         assert not leftover.exists()
 
+    def test_fsync_comes_before_the_replace(
+        self,
+        noisy_wav: Path,
+        temp_dir: Path,
+        output_dir: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """The denoised WAV is fsynced before it replaces the target."""
+        events: list[str] = []
+        real_fsync, real_replace = os.fsync, Path.replace
+
+        def fsync(fd: int) -> None:
+            events.append("fsync")
+            real_fsync(fd)
+
+        def replace(self: Path, target: Path) -> Path:
+            events.append("replace")
+            return real_replace(self, target)
+
+        separator = self._make_separator(temp_dir)
+        monkeypatch.setattr(os, "fsync", fsync)
+        monkeypatch.setattr(Path, "replace", replace)
+        output_path = output_dir / "noisy.wav"
+        restore_file(separator, noisy_wav, output_path, temp_dir)
+        assert events[-2:] == ["fsync", "replace"]
+        info = sf.info(output_path)
+        assert (info.samplerate, info.channels, info.subtype) == (_TARGET_SR, 1, "FLOAT")
+
     def test_no_partial_file_on_failure(
         self, noisy_wav: Path, temp_dir: Path, output_dir: Path
     ) -> None:
@@ -221,3 +252,43 @@ class TestRestoreFile:
             restore_file(separator, noisy_wav, output_path, temp_dir)
 
         assert not output_path.exists()
+
+
+class TestBatchExitStatus:
+    """Batch mode exits with status 1 when any file fails, and 0 when every file succeeds."""
+
+    @pytest.fixture()
+    def batch(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+        """An input directory of two WAVs, with the UVR model replaced by a stub."""
+        monkeypatch.setattr(infer_uvr, "Separator", lambda **kwargs: Mock())
+        source, target = tmp_path / "in", tmp_path / "out"
+        source.mkdir()
+        for name in ("a.wav", "b.wav"):
+            sf.write(source / name, np.zeros(1600, dtype=np.float32), _TARGET_SR)
+        argv = ["infer_uvr", "--input-dir", str(source), "--output-dir", str(target)]
+        monkeypatch.setattr(sys, "argv", argv)
+        return target
+
+    def test_a_failed_file_exits_1_after_the_rest_are_restored(
+        self, batch: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        def restore(separator: object, source: Path, output: Path, scratch: Path) -> None:
+            if source.name == "a.wav":
+                raise RuntimeError("UVR crashed")
+            output.write_bytes(b"restored")
+
+        monkeypatch.setattr(infer_uvr, "restore_file", restore)
+        with pytest.raises(SystemExit) as stopped:
+            infer_uvr.main()
+        assert stopped.value.code == 1
+        assert sorted(p.name for p in batch.iterdir()) == ["b.wav"]
+
+    def test_every_file_restored_returns_normally(
+        self, batch: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        def restore(separator: object, source: Path, output: Path, scratch: Path) -> None:
+            output.write_bytes(b"restored")
+
+        monkeypatch.setattr(infer_uvr, "restore_file", restore)
+        infer_uvr.main()
+        assert sorted(p.name for p in batch.iterdir()) == ["a.wav", "b.wav"]

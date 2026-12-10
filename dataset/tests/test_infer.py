@@ -2,9 +2,17 @@
 
 from __future__ import annotations
 
+import os
+import sys
+from pathlib import Path
+
 import numpy as np
 import pytest
+import soundfile as sf
+import torch
 from app.models.chunking import FRAME_LEN, OVERLAP, chunk_audio, overlap_add
+
+from dataset import infer
 
 _STEP = FRAME_LEN - OVERLAP
 
@@ -225,3 +233,81 @@ class TestOverlapAdd:
 
         assert not np.any(np.isnan(result)), "Zero-weight positions must be 0, not NaN"
         np.testing.assert_array_equal(result[FRAME_LEN * 2 :], 0.0)
+
+
+def _write_wavs(directory: Path, names: list[str]) -> None:
+    """Write a short 16 kHz mono WAV for each name."""
+    directory.mkdir()
+    for name in names:
+        sf.write(directory / name, np.zeros(1600, dtype=np.float32), 16_000)
+
+
+class TestBatchExitStatus:
+    """Batch mode exits with status 1 when any file fails, and 0 when every file succeeds."""
+
+    @pytest.fixture()
+    def batch(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Path, Path]:
+        """Input and output directories, with the model load replaced by a stub."""
+        monkeypatch.setattr(infer, "_select_device", lambda: torch.device("cpu"))
+        monkeypatch.setattr(infer, "_load_generator", lambda path, device: object())
+        source, target = tmp_path / "in", tmp_path / "out"
+        _write_wavs(source, ["a.wav", "b.wav"])
+        argv = ["infer", "--checkpoint", "x.pt", "--input-dir", str(source)]
+        monkeypatch.setattr(sys, "argv", [*argv, "--output-dir", str(target)])
+        return source, target
+
+    def test_a_failed_file_exits_1_after_the_rest_are_restored(
+        self, batch: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        def restore(generator: object, source: Path, output: Path, device: object) -> None:
+            if source.name == "a.wav":
+                raise RuntimeError("decode failed")
+            output.write_bytes(b"restored")
+
+        monkeypatch.setattr(infer, "restore_file", restore)
+        with pytest.raises(SystemExit) as stopped:
+            infer.main()
+        assert stopped.value.code == 1
+        assert sorted(p.name for p in batch[1].iterdir()) == ["b.wav"]
+
+    def test_every_file_restored_returns_normally(
+        self, batch: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        def restore(generator: object, source: Path, output: Path, device: object) -> None:
+            output.write_bytes(b"restored")
+
+        monkeypatch.setattr(infer, "restore_file", restore)
+        infer.main()
+        assert sorted(p.name for p in batch[1].iterdir()) == ["a.wav", "b.wav"]
+
+
+class TestRestoredFileWrite:
+    """The restored WAV is fsynced before it replaces the target."""
+
+    def test_fsync_comes_before_the_replace(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        source = tmp_path / "in.wav"
+        audio = np.linspace(-0.5, 0.5, 1600, dtype=np.float32)
+        sf.write(source, audio, 16_000)
+        monkeypatch.setattr(infer, "restore_audio", lambda generator, samples, device: samples)
+        events: list[str] = []
+        real_fsync, real_replace = os.fsync, Path.replace
+
+        def fsync(fd: int) -> None:
+            events.append("fsync")
+            real_fsync(fd)
+
+        def replace(self: Path, target: Path) -> Path:
+            events.append("replace")
+            return real_replace(self, target)
+
+        monkeypatch.setattr(os, "fsync", fsync)
+        monkeypatch.setattr(Path, "replace", replace)
+        output = tmp_path / "out.wav"
+        infer.restore_file(object(), source, output, torch.device("cpu"))
+        assert events == ["fsync", "replace"]
+        restored, rate = sf.read(output, dtype="float32")
+        assert rate == 16_000
+        np.testing.assert_allclose(restored, audio, atol=1e-4)
+        assert [p.name for p in tmp_path.iterdir() if p.name.startswith(".")] == []

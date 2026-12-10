@@ -15,10 +15,9 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import io
 import logging
-import os
 import sys
-import tempfile
 import time
 from pathlib import Path
 
@@ -31,6 +30,8 @@ import torch
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "backend"))
 from app.models.chunking import chunk_audio, overlap_add
 from app.models.op_gan import OpGANGenerator
+
+from benchmark.atomic_write import write_atomically
 
 logger = logging.getLogger(__name__)
 
@@ -134,15 +135,10 @@ def restore_file(
     restored = restore_audio(generator, audio, device)
     elapsed = time.monotonic() - start
 
-    # Write to temp file then atomic rename to avoid corrupt files on crash
-    tmp_fd, tmp_path = tempfile.mkstemp(suffix=".wav", dir=output_path.parent)
-    os.close(tmp_fd)
-    try:
-        sf.write(tmp_path, restored, _EXPECTED_SR)
-        Path(tmp_path).replace(output_path)
-    except BaseException:  # broad: catches Ctrl+C so temp file is removed before re-raising
-        Path(tmp_path).unlink(missing_ok=True)
-        raise
+    # Encoded in memory, then written via temp file, fsync and replace (no partial file)
+    buffer = io.BytesIO()
+    sf.write(buffer, restored, _EXPECTED_SR, format="WAV")
+    write_atomically(output_path, buffer.getbuffer())
 
     duration = len(audio) / _EXPECTED_SR
     logger.info(
@@ -166,6 +162,33 @@ def _select_device() -> torch.device:
         device = torch.device("cpu")
         logger.info("Using CPU")
     return device
+
+
+def _restore_all(
+    generator: OpGANGenerator, files: list[Path], output_dir: Path, device: torch.device
+) -> int:
+    """Restore each file into *output_dir*, logging and counting failures.
+
+    One file's failure does not stop the batch (per-file fail-open); the count lets the
+    caller exit with a failure status.
+
+    Returns:
+        The number of files that failed.
+    """
+    failed = 0
+    for i, wav_file in enumerate(files):
+        try:
+            restore_file(generator, wav_file, output_dir / wav_file.name, device)
+        except Exception as e:
+            logger.error("Failed to restore %s: %s", wav_file.name, e, exc_info=True)
+            failed += 1
+
+        if torch.cuda.is_available() and (i + 1) % 100 == 0:
+            torch.cuda.empty_cache()
+
+        if (i + 1) % 1000 == 0:
+            logger.info("Progress: %d/%d files", i + 1, len(files))
+    return failed
 
 
 def main() -> None:
@@ -230,29 +253,17 @@ def main() -> None:
             logger.info("Skipping %d already-processed files", skipped)
 
         logger.info("Processing %d files from %s", len(remaining), args.input_dir)
-        failed = 0
-        for i, wav_file in enumerate(remaining):
-            output_path = args.output_dir / wav_file.name
-            try:
-                restore_file(generator, wav_file, output_path, device)
-            except Exception as e:
-                logger.error("Failed to restore %s: %s", wav_file.name, e, exc_info=True)
-                failed += 1
-
-            if torch.cuda.is_available() and (i + 1) % 100 == 0:
-                torch.cuda.empty_cache()
-
-            if (i + 1) % 1000 == 0:
-                logger.info("Progress: %d/%d files", i + 1, len(remaining))
-
-        succeeded = len(remaining) - failed
+        failed = _restore_all(generator, remaining, args.output_dir, device)
         logger.info(
             "Done. Restored %d/%d files to %s (skipped %d existing)",
-            succeeded,
+            len(remaining) - failed,
             len(remaining),
             args.output_dir,
             skipped,
         )
+        if failed:
+            logger.error("%d of %d files failed; see the errors above", failed, len(remaining))
+            sys.exit(1)
 
 
 if __name__ == "__main__":

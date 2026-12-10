@@ -11,8 +11,8 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import io
 import logging
-import os
 import shutil
 import sys
 import tempfile
@@ -22,6 +22,8 @@ from pathlib import Path
 import librosa
 import soundfile as sf
 from audio_separator.separator import Separator
+
+from benchmark.atomic_write import write_atomically
 
 logger = logging.getLogger(__name__)
 
@@ -123,17 +125,34 @@ def restore_file(
     # Resample UVR output back to 16 kHz mono to match clean references
     audio, _ = librosa.load(str(denoised), sr=_TARGET_SR, mono=True)
 
-    # Atomic write: temp file then rename to avoid corrupt files on crash
-    tmp_fd, tmp_path = tempfile.mkstemp(suffix=".wav", dir=output_path.parent)
-    os.close(tmp_fd)
-    try:
-        sf.write(tmp_path, audio, _TARGET_SR, subtype="FLOAT")
-        Path(tmp_path).replace(output_path)
-    except BaseException:  # broad: catches Ctrl+C so temp file is removed before re-raising
-        Path(tmp_path).unlink(missing_ok=True)
-        raise
+    # Encoded in memory, then written via temp file, fsync and replace (no partial file)
+    buffer = io.BytesIO()
+    sf.write(buffer, audio, _TARGET_SR, format="WAV", subtype="FLOAT")
+    write_atomically(output_path, buffer.getbuffer())
 
     logger.info("Restored %s in %.2fs", input_path.name, elapsed)
+
+
+def _restore_all(separator: Separator, files: list[Path], output_dir: Path, temp_dir: Path) -> int:
+    """Restore each file into *output_dir*, logging and counting failures.
+
+    One file's failure does not stop the batch (per-file fail-open); the count lets the
+    caller exit with a failure status.
+
+    Returns:
+        The number of files that failed.
+    """
+    failed = 0
+    for i, wav_file in enumerate(files):
+        try:
+            restore_file(separator, wav_file, output_dir / wav_file.name, temp_dir)
+        except Exception as e:
+            logger.error("Failed to restore %s: %s", wav_file.name, e, exc_info=True)
+            failed += 1
+
+        if (i + 1) % 1000 == 0:
+            logger.info("Progress: %d/%d files", i + 1, len(files))
+    return failed
 
 
 def main() -> None:
@@ -193,30 +212,19 @@ def main() -> None:
             logger.info("Skipping %d already-processed files", skipped)
 
         logger.info("Processing %d files from %s", len(remaining), args.input_dir)
-        failed = 0
         total_start = time.monotonic()
-
-        for i, wav_file in enumerate(remaining):
-            output_path = args.output_dir / wav_file.name
-            try:
-                restore_file(separator, wav_file, output_path, temp_dir)
-            except Exception as e:
-                logger.error("Failed to restore %s: %s", wav_file.name, e, exc_info=True)
-                failed += 1
-
-            if (i + 1) % 1000 == 0:
-                logger.info("Progress: %d/%d files", i + 1, len(remaining))
-
-        total_elapsed = time.monotonic() - total_start
-        succeeded = len(remaining) - failed
+        failed = _restore_all(separator, remaining, args.output_dir, temp_dir)
         logger.info(
             "Done. Restored %d/%d files to %s in %.1fs (skipped %d existing)",
-            succeeded,
+            len(remaining) - failed,
             len(remaining),
             args.output_dir,
-            total_elapsed,
+            time.monotonic() - total_start,
             skipped,
         )
+    if failed:
+        logger.error("%d of %d files failed; see the errors above", failed, len(remaining))
+        sys.exit(1)
 
 
 if __name__ == "__main__":
