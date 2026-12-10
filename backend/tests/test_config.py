@@ -8,6 +8,7 @@ from app.config import (
     JobStoreBackend,
     RateLimiterBackend,
     Settings,
+    UploadGrantsBackend,
 )
 
 
@@ -346,3 +347,86 @@ def test_cors_origins_without_an_origin_parse_to_empty(monkeypatch, tmp_path, ra
     _base_dirs(monkeypatch, tmp_path)
     monkeypatch.setenv("CORS_ORIGINS", raw)
     assert Settings().cors_origins == []
+
+
+# --- Upload grants (ADR 011) ---
+
+
+def test_upload_grants_default_to_none(monkeypatch, tmp_path) -> None:
+    """With UPLOAD_GRANTS unset, grants are off and no bucket is needed."""
+    _base_dirs(monkeypatch, tmp_path)
+    monkeypatch.delenv("UPLOAD_GRANTS", raising=False)
+    monkeypatch.delenv("UPLOAD_BUCKET", raising=False)
+    loaded = Settings()
+    assert loaded.upload_grants is UploadGrantsBackend.NONE
+    assert loaded.upload_bucket is None
+
+
+def test_upload_grants_reject_unknown_value(monkeypatch, tmp_path) -> None:
+    """An UPLOAD_GRANTS other than none or s3 raises ValueError when settings load."""
+    _base_dirs(monkeypatch, tmp_path)
+    monkeypatch.setenv("UPLOAD_GRANTS", "gcs")
+    with pytest.raises(ValueError, match="Invalid UPLOAD_GRANTS"):
+        Settings()
+
+
+def test_s3_upload_grants_need_a_bucket(monkeypatch, tmp_path) -> None:
+    """UPLOAD_GRANTS=s3 without UPLOAD_BUCKET raises ValueError when settings load."""
+    _base_dirs(monkeypatch, tmp_path)
+    monkeypatch.setenv("UPLOAD_GRANTS", "s3")
+    monkeypatch.delenv("UPLOAD_BUCKET", raising=False)
+    with pytest.raises(ValueError, match="UPLOAD_BUCKET is required"):
+        Settings()
+
+
+@pytest.mark.parametrize(
+    "bucket",
+    [
+        "ab",  # shorter than 3
+        "a" * 64,  # longer than 63
+        "Uploads-bucket",  # upper case
+        "uploads.bucket",  # dots are refused here (virtual-hosted TLS)
+        "-uploads",  # must start with a letter or digit
+        "uploads-",  # must end with a letter or digit
+        "uploads_bucket",  # underscore
+    ],
+)
+def test_upload_bucket_rejects_invalid_names(monkeypatch, tmp_path, bucket) -> None:
+    """A bucket name outside lower-case letters, digits and inner hyphens, 3 to 63 long, raises."""
+    _base_dirs(monkeypatch, tmp_path)
+    monkeypatch.setenv("UPLOAD_GRANTS", "s3")
+    monkeypatch.setenv("UPLOAD_BUCKET", bucket)
+    with pytest.raises(ValueError, match="Invalid UPLOAD_BUCKET"):
+        Settings()
+
+
+@pytest.mark.parametrize(
+    ("grant", "start", "message"),
+    [
+        ("59", "900", "UPLOAD_GRANT_SECONDS must be between 60 and 900"),
+        ("901", "901", "UPLOAD_GRANT_SECONDS must be between 60 and 900"),
+        ("300", "299", "UPLOAD_START_SECONDS must be at least UPLOAD_GRANT_SECONDS"),
+    ],
+)
+def test_upload_grant_windows_are_bounded(monkeypatch, tmp_path, grant, start, message) -> None:
+    """The grant lifetime stays within 60 to 900 s, and the start window covers it."""
+    _base_dirs(monkeypatch, tmp_path)
+    monkeypatch.setenv("UPLOAD_GRANTS", "s3")
+    monkeypatch.setenv("UPLOAD_BUCKET", "harmony-uploads")
+    monkeypatch.setenv("UPLOAD_GRANT_SECONDS", grant)
+    monkeypatch.setenv("UPLOAD_START_SECONDS", start)
+    with pytest.raises(ValueError, match=message):
+        Settings()
+
+
+def test_s3_upload_grants_load_with_defaults(monkeypatch, tmp_path) -> None:
+    """A valid bucket with the windows unset loads the ADR 011 defaults."""
+    _base_dirs(monkeypatch, tmp_path)
+    monkeypatch.setenv("UPLOAD_GRANTS", "s3")
+    monkeypatch.setenv("UPLOAD_BUCKET", "harmony-uploads-1")
+    monkeypatch.delenv("UPLOAD_GRANT_SECONDS", raising=False)
+    monkeypatch.delenv("UPLOAD_START_SECONDS", raising=False)
+    loaded = Settings()
+    assert loaded.upload_grants is UploadGrantsBackend.S3
+    assert loaded.upload_bucket == "harmony-uploads-1"
+    assert (loaded.upload_grant_seconds, loaded.upload_start_seconds) == (300, 900)
