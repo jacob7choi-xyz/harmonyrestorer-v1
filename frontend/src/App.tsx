@@ -1,6 +1,7 @@
 import { useState, useCallback, useRef, useEffect } from 'react';
 import { Download, Play, Pause, RotateCcw, Music, Github, Linkedin, Instagram, Youtube } from 'lucide-react';
-import { uploadAudio, pollUntilDone, getDownloadUrl } from './api/client';
+import { uploadAudio, uploadAudioViaGrant, pollUntilDone, getDownloadUrl } from './api/client';
+import { UPLOAD_MODE } from './config';
 import { UploadArea } from './components/UploadArea';
 import { validateAudioFile } from './fileValidation';
 import { TapeStrip, type TapeStripPalette } from './components/TapeStrip';
@@ -277,7 +278,8 @@ export default function HarmonyRestorer(): React.JSX.Element {
     setEnhancedUnavailable(false);
 
     try {
-      const { job_id } = await uploadAudio(file, controller.signal);
+      const upload = UPLOAD_MODE === 'grant' ? uploadAudioViaGrant : uploadAudio;
+      const { job_id } = await upload(file, controller.signal);
       setStatus({ status: 'queued', progress: 10, message: 'Queued for processing...', jobId: job_id });
 
       const result = await pollUntilDone(job_id, (update) => {

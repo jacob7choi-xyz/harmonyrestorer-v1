@@ -5,6 +5,7 @@ import App from '../App';
 // Mock API client
 vi.mock('../api/client', () => ({
   uploadAudio: vi.fn(),
+  uploadAudioViaGrant: vi.fn(),
   pollUntilDone: vi.fn(),
   getDownloadUrl: vi.fn(
     (id: string, format = 'wav') => `/api/v1/download/${id}?format=${format}`,

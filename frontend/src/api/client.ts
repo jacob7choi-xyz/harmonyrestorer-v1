@@ -48,6 +48,67 @@ export async function uploadAudio(
   return res.json();
 }
 
+interface UploadGrant {
+  upload_id: string;
+  url: string;
+  fields: Record<string, string>;
+  expires_in: number;
+  max_bytes: number;
+}
+
+/** The backend's reason for a refused request, or a fallback naming the step. */
+async function backendError(res: Response, step: string): Promise<Error> {
+  const err = await res.json().catch(() => ({ detail: `${step} failed` }));
+  return new Error(err.detail ?? `${step} failed (${res.status})`);
+}
+
+/** Posts the file to storage with the grant's fields; S3 requires the file last. */
+async function postToStorage(grant: UploadGrant, file: File, signal?: AbortSignal): Promise<void> {
+  const form = new FormData();
+  for (const [name, value] of Object.entries(grant.fields)) {
+    form.append(name, value);
+  }
+  form.append('file', file);
+
+  const res = await fetch(grant.url, { method: 'POST', body: form, signal });
+  if (res.ok) return;
+  // S3 answers with an XML error document; only its code is read
+  const body = await res.text().catch(() => '');
+  if (body.includes('<Code>EntityTooLarge</Code>')) {
+    const maxMb = Math.round(grant.max_bytes / (1024 * 1024));
+    throw new Error(`File too large (max ${maxMb} MB)`);
+  }
+  throw new Error('Upload to storage failed');
+}
+
+/**
+ * Uploads through a storage grant (docs/adr/011-upload-grants.md): asks the
+ * backend for a grant, posts the file straight to storage, then asks the backend
+ * to start the job. Resolves to the same response as uploadAudio.
+ */
+export async function uploadAudioViaGrant(
+  file: File,
+  signal?: AbortSignal,
+): Promise<UploadResponse> {
+  const grantRes = await fetch(`${API_BASE}/uploads`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ filename: file.name }),
+    signal,
+  });
+  if (!grantRes.ok) throw await backendError(grantRes, 'Upload');
+  const grant: UploadGrant = await grantRes.json();
+
+  await postToStorage(grant, file, signal);
+
+  const startRes = await fetch(`${API_BASE}/uploads/${grant.upload_id}/denoise`, {
+    method: 'POST',
+    signal,
+  });
+  if (!startRes.ok) throw await backendError(startRes, 'Upload');
+  return startRes.json();
+}
+
 export async function getJobStatus(
   jobId: string,
   signal?: AbortSignal,
