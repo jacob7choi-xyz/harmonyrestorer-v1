@@ -332,6 +332,40 @@ describe('App (HarmonyRestorer)', () => {
     );
   });
 
+  it('says which download formats are lossless and which are compressed', async () => {
+    mockUpload.mockResolvedValue({ job_id: 'copy-1', status: 'queued', message: 'Queued' });
+    mockPoll.mockImplementation(async (jobId, onUpdate) => {
+      const result = {
+        job_id: jobId,
+        status: 'completed' as const,
+        progress: 100,
+        message: 'Done',
+        completed_at: null,
+        download_url: `/api/v1/download/${jobId}`,
+        processing_time: 1.0,
+      };
+      onUpdate(result);
+      return result;
+    });
+
+    vi.useFakeTimers();
+    render(<App />);
+    await selectFileAndRestoreTimers();
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: /enhance/i }));
+    });
+    await waitFor(() => {
+      expect(screen.getByRole('link', { name: /download/i })).toBeInTheDocument();
+    });
+
+    // MP3, OGG and M4A are lossy re-encodes, so the format does change quality
+    expect(screen.queryByText(/not quality/i)).not.toBeInTheDocument();
+    expect(screen.getByText(/WAV and FLAC keep the restored audio exactly/)).toBeInTheDocument();
+    expect(
+      screen.getByText(/MP3, OGG and M4A are smaller, compressed copies that lose some detail/),
+    ).toBeInTheDocument();
+  });
+
   it('shows error message when upload fails', async () => {
     mockUpload.mockRejectedValue(new Error('Server unavailable'));
 

@@ -717,9 +717,9 @@ export default function HarmonyRestorer(): React.JSX.Element {
                 ))}
               </div>
               <p className="max-w-md text-center text-xs text-ink-muted">
-                Every format carries the same restoration, rendered at 16 kHz mono,
-                the model's native resolution. Your choice changes file size and
-                compatibility, not quality.
+                Every format is rendered at 16 kHz mono, the model's native resolution.
+                WAV and FLAC keep the restored audio exactly. MP3, OGG and M4A are
+                smaller, compressed copies that lose some detail.
               </p>
             </div>
 
