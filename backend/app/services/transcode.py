@@ -41,11 +41,24 @@ DOWNLOAD_FORMATS: dict[str, str] = {
     "m4a": "audio/mp4",
 }
 
+# The encoder and its setting for each converted format, named so that no ffmpeg build picks
+# its own default (a build without libvorbis, for one, writes FLAC into an .ogg file). Measured
+# on a 10-second 16 kHz mono test signal with the runtime image's ffmpeg 7.1.5 (2026-12-10):
+# libmp3lame gave 128 kb/s; libvorbis refused a 128 kb/s target and gave 99 kb/s at its
+# highest quality, 10 (it varies with the audio); the native AAC encoder gave 73 kb/s for
+# 96, 128 and 160 kb/s targets alike, so no bitrate is set for it.
+_ENCODER_ARGS: dict[str, tuple[str, ...]] = {
+    "mp3": ("-c:a", "libmp3lame", "-b:a", "128k"),
+    "flac": ("-c:a", "flac"),
+    "ogg": ("-c:a", "libvorbis", "-q:a", "10"),
+    "m4a": ("-c:a", "aac"),
+}
+
 
 def transcode_output(wav_path: Path, fmt: str) -> Path:
     """Convert a restored WAV into the requested format, cached beside it.
 
-    The encoder is inferred by ffmpeg from the output extension. Results are
+    The encoder and its setting come from _ENCODER_ARGS. Results are
     written atomically and cached, so repeat downloads of the same format
     never reconvert.
 
@@ -118,6 +131,7 @@ def _run_conversion(wav_path: Path, fmt: str, target: Path) -> None:
             str(wav_path),
             "-threads",
             "1",
+            *_ENCODER_ARGS[fmt],
             str(tmp_path),
         ]
         # nosec B603 - argv is fixed; paths are server-generated (UUID-derived)
