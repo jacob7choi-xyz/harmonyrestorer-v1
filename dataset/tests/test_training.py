@@ -182,6 +182,24 @@ class TestGradientHealthMonitor:
             monitor.check_and_clip_gradients(model, "test")
         assert any("Very small gradients" in r.message for r in caplog.records)
 
+    def test_nonfinite_norm_warns_and_stays_out_of_stats(
+        self, model_with_grad: nn.Linear, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """A NaN norm is logged as a warning and kept out of the history and its stats."""
+        monitor = GradientHealthMonitor()
+        monitor.check_and_clip_gradients(model_with_grad, "test")
+        for p in model_with_grad.parameters():
+            if p.grad is not None:
+                p.grad.fill_(float("nan"))
+        with caplog.at_level(logging.WARNING, logger="dataset.train"):
+            norm = monitor.check_and_clip_gradients(model_with_grad, "test")
+        assert norm != norm
+        assert any("Non-finite gradient norm" in r.message for r in caplog.records)
+        assert monitor.step_count == 2
+        assert [entry["step"] for entry in monitor.gradient_history] == [1]
+        stats = monitor.get_gradient_stats()
+        assert all(value == value for value in stats.values())
+
     def test_periodic_logging(
         self, model_with_grad: nn.Linear, caplog: pytest.LogCaptureFixture
     ) -> None:

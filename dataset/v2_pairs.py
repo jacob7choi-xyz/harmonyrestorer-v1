@@ -104,6 +104,8 @@ LISTING_NAME = "files.sha256"
 LISTING_FIELD = "files_sha256"
 _LISTING_LINE = re.compile(r"([0-9a-f]{64})  ([^\n]+)")
 VERSIONED_PACKAGES = ("numpy", "scipy", "librosa", "soundfile", "soxr")
+# provenance() runs git here, so it records this repository whatever the working directory.
+_REPO_ROOT = Path(__file__).resolve().parent.parent
 
 Audio = npt.NDArray[np.float32]
 Samples = npt.NDArray[np.float64]
@@ -928,8 +930,14 @@ def generate(inputs: Inputs, provenance: Mapping[str, object]) -> dict[str, obje
 
 
 def _git(*args: str) -> str:
-    """The output of a git command run in the working directory."""
-    return subprocess.run(["git", *args], check=True, capture_output=True, text=True).stdout
+    """The output of a git command run in this repository's root.
+
+    The root is found from this file, not the working directory, so a run started from
+    another directory still records this repository rather than failing or naming another one.
+    """
+    return subprocess.run(
+        ["git", *args], check=True, capture_output=True, text=True, cwd=_REPO_ROOT
+    ).stdout
 
 
 def provenance() -> dict[str, object]:

@@ -6,6 +6,7 @@ import dataclasses
 import hashlib
 import io
 import json
+import subprocess
 from collections.abc import Mapping
 from pathlib import Path
 
@@ -398,6 +399,23 @@ class TestGenerate:
         assert document["raw_files"] == {r.filename: r.sha256 for r in generated.corpus}
         assert document["checks"]["frames"]["by_side"] == {TRAINING: 4, VALIDATION: 2}
         assert document["checks"][f"{pairs.SYNTHETIC}/{TRAINING}"]["real_pairs"] == 0
+
+
+class TestProvenance:
+    """provenance() records this repository whatever directory the process runs in."""
+
+    def test_records_this_repository_from_another_directory(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        repo = Path(pairs.__file__).resolve().parent.parent
+        expected = subprocess.run(
+            ["git", "-C", str(repo), "rev-parse", "HEAD"],
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout.strip()
+        monkeypatch.chdir(tmp_path)
+        assert pairs.provenance()["git_head"] == expected
 
 
 def _frames(inputs: pairs.Inputs) -> list[pairs.Frame]:
