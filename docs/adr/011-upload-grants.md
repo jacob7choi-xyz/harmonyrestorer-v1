@@ -91,7 +91,9 @@ These are the documentation's statements. The behaviours this design depends on 
    - a lifecycle rule that expires objects under `uploads/` after 1 day;
    - CORS allowing only `https://harmonyrestorer.online`, method `POST`.
 
-8. **The execution role gains three actions on one prefix:** `s3:PutObject` (needed to sign the POST), `s3:GetObject` (for `HeadObject` and the download) and `s3:DeleteObject`, all on `arn:aws:s3:::{bucket}/uploads/*`. It gets no bucket-level action.
+8. **The execution role gains three object actions on one prefix, and `s3:ListBucket` on the bucket:** `s3:PutObject` (needed to sign the POST), `s3:GetObject` (for `HeadObject` and the download) and `s3:DeleteObject`, all on `arn:aws:s3:::{bucket}/uploads/*`, and `s3:ListBucket` on `arn:aws:s3:::{bucket}`.
+
+   > **Note:** Amended on 2026-12-12, before the policy was applied. As first written, this decision gave the role no bucket-level action. The S3 API reference for `HeadObject` and `GetObject` (Permissions section, read on 2026-12-12) says that without `s3:ListBucket`, a request for a key that does not exist returns 403 instead of 404. The adapter treats only `404`, `NoSuchKey` and `NotFound` as a missing object (`backend/app/services/upload_grants.py:27`), so a start for a missing upload would have returned 503 instead of decision 3's 404. What the action adds: anyone holding the role's credentials could already read, replace or delete an upload whose ID they know, and with `s3:ListBucket` they can also list the keys, which are the upload IDs (see Security). The alternative not chosen was treating 403 as a missing object in the adapter, which would report a real permission fault as a missing upload.
 
 9. **The kill switch is unchanged.** Grants already issued stay usable for up to `UPLOAD_GRANT_SECONDS` after the function URL is closed, and the bytes they upload expire with the lifecycle rule. The switch is not given permission over the bucket or the role. See Consequences for what this costs at most.
 
@@ -112,9 +114,11 @@ The hosted limit stays at 4 MiB until each of these has passed and been recorded
 5. Anonymous `GetObject` and `ListBucket` on the bucket return 403, and a non-TLS request is refused.
 6. A CORS preflight from another origin is refused.
 7. Starting the same upload twice creates one job; starting a missing upload gives 404.
-8. A start refused with 503 leaves the object, and a later start succeeds.
+8. A start refused because the backend is busy leaves the object, and a later start succeeds. On the function the refusal is Lambda's 429, not the app's 503 (see the note below).
 9. A five-minute recording of 5 to 10 MB completes end to end, and its object is gone afterwards.
 10. The lifecycle rule is in place (`get-bucket-lifecycle-configuration`).
+
+> **Note:** Amended on 2026-12-13, after tests 1 to 8 and 10 ran on the function. Two refusals the app can give cannot be produced there: decision 3's 409 for a start already in progress, and the admission 503 that test 8 first named. The start route holds its request until inference ends (`backend/app/routes/denoise.py:439-442`), and reserved concurrency of 1 (ADR 009) makes Lambda refuse a second request with 429 before the app sees it. Both refusals stay in the code and are covered by unit tests against a fake store, not S3 (`backend/tests/test_upload_routes.py`: `test_busy_admission_keeps_the_object_for_a_retry` and `test_a_start_already_in_progress_is_409`). Test 8 was run on the function as now written: a start sent while another job ran got Lambda's 429, its object stayed, and a later start of the same upload succeeded. The results are recorded in the runbook, step 13.4.
 
 ### Security
 
