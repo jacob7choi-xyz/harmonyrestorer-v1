@@ -10,6 +10,13 @@ import {
 
 vi.stubEnv('VITE_API_URL', '/api/v1')
 
+const LAMBDA_THROTTLE_BODY = {
+  Reason: 'ReservedFunctionConcurrentInvocationLimitExceeded',
+  Type: 'User',
+  message: 'Rate Exceeded.',
+}
+const BUSY_MESSAGE = 'The restorer is busy with another recording. Try again in a minute.'
+
 function mockFetchResponse(data: unknown, ok = true, status = 200): void {
   globalThis.fetch = vi.fn().mockResolvedValueOnce({
     ok,
@@ -64,6 +71,21 @@ describe('uploadAudio', () => {
 
     const file = new File(['data'], 'test.wav', { type: 'audio/wav' })
     await expect(uploadAudio(file)).rejects.toThrow('Upload failed (422)')
+  })
+
+  it('says the restorer is busy when the platform throttles the request', async () => {
+    // The body Lambda sends when reserved concurrency is in use (measured 2026-12-13)
+    mockFetchResponse(LAMBDA_THROTTLE_BODY, false, 429)
+
+    const file = new File(['data'], 'test.wav', { type: 'audio/wav' })
+    await expect(uploadAudio(file)).rejects.toThrow(BUSY_MESSAGE)
+  })
+
+  it("keeps the backend's own reason for a 429 that has one", async () => {
+    mockFetchResponse({ detail: 'Too many requests. Try again later.' }, false, 429)
+
+    const file = new File(['data'], 'test.wav', { type: 'audio/wav' })
+    await expect(uploadAudio(file)).rejects.toThrow('Too many requests. Try again later.')
   })
 
   it('passes AbortSignal to fetch', async () => {
@@ -621,6 +643,15 @@ describe('uploadAudioViaGrant', () => {
     expect(fetchMock).toHaveBeenCalledTimes(1)
   })
 
+  it('says the restorer is busy when the grant request is throttled, and posts nothing', async () => {
+    const fetchMock = vi.fn().mockResolvedValueOnce(json(LAMBDA_THROTTLE_BODY, false, 429))
+    globalThis.fetch = fetchMock
+    const file = new File(['x'], 'a.wav', { type: 'audio/wav' })
+
+    await expect(uploadAudioViaGrant(file)).rejects.toThrow(BUSY_MESSAGE)
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+  })
+
   it('names the size limit when storage refuses the file as too large', async () => {
     globalThis.fetch = vi
       .fn()
@@ -650,5 +681,113 @@ describe('uploadAudioViaGrant', () => {
     const file = new File(['x'], 'a.wav', { type: 'audio/wav' })
 
     await expect(uploadAudioViaGrant(file)).rejects.toThrow('Upload expired. Upload the file again.')
+  })
+})
+
+describe('uploadAudioViaGrant when the start is throttled', () => {
+  const grant = {
+    upload_id: 'u-1',
+    url: 'https://harmony-uploads.s3.amazonaws.com/',
+    fields: { key: 'uploads/u-1', policy: 'p' },
+    expires_in: 300,
+    max_bytes: 4 * 1024 * 1024,
+  }
+  const started = { job_id: 'j-1', status: 'completed', message: 'Denoising complete' }
+  const throttled = { ok: false, status: 429, json: () => Promise.resolve(LAMBDA_THROTTLE_BODY) }
+
+  function ok(data: unknown): object {
+    return { ok: true, status: 200, json: () => Promise.resolve(data) }
+  }
+
+  // Answers the grant and the storage POST, then each start with the next response.
+  // Returns the fake-clock time of each start request.
+  function startSequence(starts: object[], fallback: object = throttled): number[] {
+    const startTimes: number[] = []
+    let next = 0
+    globalThis.fetch = vi.fn().mockImplementation((url: string) => {
+      if (url === '/api/v1/uploads') return Promise.resolve(ok(grant))
+      if (url === grant.url) return Promise.resolve({ ok: true, status: 204 })
+      startTimes.push(Date.now())
+      const response = next < starts.length ? starts[next] : fallback
+      next += 1
+      return Promise.resolve(response)
+    })
+    return startTimes
+  }
+
+  function storagePosts(): number {
+    const calls = vi.mocked(globalThis.fetch).mock.calls
+    return calls.filter(([url]) => url === grant.url).length
+  }
+
+  const file = new File(['x'], 'a.wav', { type: 'audio/wav' })
+
+  beforeEach(() => {
+    vi.restoreAllMocks()
+    vi.useFakeTimers()
+  })
+
+  afterEach(() => {
+    vi.useRealTimers()
+  })
+
+  it('starts the same upload again after a throttled start, without uploading again', async () => {
+    const startTimes = startSequence([throttled, ok(started)])
+    const promise = uploadAudioViaGrant(file)
+
+    await vi.advanceTimersByTimeAsync(1500)
+    expect(await promise).toEqual(started)
+    expect(startTimes.length).toBe(2)
+    expect(startTimes[1] - startTimes[0]).toBe(1500)
+    expect(storagePosts()).toBe(1)
+  })
+
+  it('stops after two minutes of throttled starts and says the restorer is busy', async () => {
+    const startTimes = startSequence([])
+    const rejection = uploadAudioViaGrant(file).catch((e: Error) => e)
+
+    await vi.advanceTimersByTimeAsync(130_000)
+    const error = await rejection
+    expect(error).toBeInstanceOf(Error)
+    expect(error.message).toBe(BUSY_MESSAGE)
+    // Waits of 1.5, 3 and 6 s, then 10 s each, until 120 s have passed:
+    // the 15th start is answered at 120.5 s and is the last.
+    expect(startTimes.length).toBe(15)
+    expect(startTimes[startTimes.length - 1] - startTimes[0]).toBe(120_500)
+
+    await vi.advanceTimersByTimeAsync(60_000)
+    expect(startTimes.length).toBe(15)
+    expect(storagePosts()).toBe(1)
+  })
+
+  it("does not retry a 429 that carries the backend's own reason", async () => {
+    const limited = {
+      ok: false,
+      status: 429,
+      json: () => Promise.resolve({ detail: 'Too many requests. Try again later.' }),
+    }
+    const startTimes = startSequence([limited])
+    const rejection = uploadAudioViaGrant(file).catch((e: Error) => e)
+
+    await vi.advanceTimersByTimeAsync(0)
+    expect((await rejection).message).toBe('Too many requests. Try again later.')
+    await vi.advanceTimersByTimeAsync(20_000)
+    expect(startTimes.length).toBe(1)
+  })
+
+  it('rejects with AbortError when aborted while waiting to start again', async () => {
+    const startTimes = startSequence([])
+    const controller = new AbortController()
+    const rejection = uploadAudioViaGrant(file, controller.signal).catch((e: unknown) => e)
+
+    await vi.advanceTimersByTimeAsync(0)
+    expect(startTimes.length).toBe(1)
+    controller.abort()
+    await vi.advanceTimersByTimeAsync(20_000)
+
+    const error = await rejection
+    expect(error).toBeInstanceOf(DOMException)
+    expect((error as DOMException).name).toBe('AbortError')
+    expect(startTimes.length).toBe(1)
   })
 })
