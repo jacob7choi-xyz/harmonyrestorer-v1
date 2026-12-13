@@ -40,10 +40,7 @@ export async function uploadAudio(
     signal,
   });
 
-  if (!res.ok) {
-    const err = await res.json().catch(() => ({ detail: 'Upload failed' }));
-    throw new Error(err.detail ?? `Upload failed (${res.status})`);
-  }
+  if (!res.ok) throw await backendError(res, 'Upload');
 
   return res.json();
 }
@@ -56,10 +53,22 @@ interface UploadGrant {
   max_bytes: number;
 }
 
-/** The backend's reason for a refused request, or a fallback naming the step. */
+const HTTP_TOO_MANY_REQUESTS = 429;
+
+const BUSY_MESSAGE = 'The restorer is busy with another recording. Try again in a minute.';
+
+/**
+ * The backend's reason for a refused request, or a fallback naming the step.
+ *
+ * A 429 with no `detail` comes from the platform, not the app: with one execution
+ * environment (the Lambda deployment in ADR 009) a request sent while another runs
+ * is refused before the app sees it. The app's own rate limit sends a `detail`.
+ */
 async function backendError(res: Response, step: string): Promise<Error> {
   const err = await res.json().catch(() => ({ detail: `${step} failed` }));
-  return new Error(err.detail ?? `${step} failed (${res.status})`);
+  const fallback =
+    res.status === HTTP_TOO_MANY_REQUESTS ? BUSY_MESSAGE : `${step} failed (${res.status})`;
+  return new Error(err.detail ?? fallback);
 }
 
 /** Posts the file to storage with the grant's fields; S3 requires the file last. */
@@ -128,8 +137,6 @@ export function getDownloadUrl(jobId: string, format: string = 'wav'): string {
 }
 
 const MAX_POLL_DURATION = 300_000;
-
-const HTTP_TOO_MANY_REQUESTS = 429;
 
 // A throttled status check waits this long at most before the next try.
 const MAX_THROTTLED_DELAY_MS = 10_000;

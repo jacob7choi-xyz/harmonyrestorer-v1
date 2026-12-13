@@ -10,6 +10,13 @@ import {
 
 vi.stubEnv('VITE_API_URL', '/api/v1')
 
+const LAMBDA_THROTTLE_BODY = {
+  Reason: 'ReservedFunctionConcurrentInvocationLimitExceeded',
+  Type: 'User',
+  message: 'Rate Exceeded.',
+}
+const BUSY_MESSAGE = 'The restorer is busy with another recording. Try again in a minute.'
+
 function mockFetchResponse(data: unknown, ok = true, status = 200): void {
   globalThis.fetch = vi.fn().mockResolvedValueOnce({
     ok,
@@ -64,6 +71,21 @@ describe('uploadAudio', () => {
 
     const file = new File(['data'], 'test.wav', { type: 'audio/wav' })
     await expect(uploadAudio(file)).rejects.toThrow('Upload failed (422)')
+  })
+
+  it('says the restorer is busy when the platform throttles the request', async () => {
+    // The body Lambda sends when reserved concurrency is in use (measured 2026-12-13)
+    mockFetchResponse(LAMBDA_THROTTLE_BODY, false, 429)
+
+    const file = new File(['data'], 'test.wav', { type: 'audio/wav' })
+    await expect(uploadAudio(file)).rejects.toThrow(BUSY_MESSAGE)
+  })
+
+  it("keeps the backend's own reason for a 429 that has one", async () => {
+    mockFetchResponse({ detail: 'Too many requests. Try again later.' }, false, 429)
+
+    const file = new File(['data'], 'test.wav', { type: 'audio/wav' })
+    await expect(uploadAudio(file)).rejects.toThrow('Too many requests. Try again later.')
   })
 
   it('passes AbortSignal to fetch', async () => {
@@ -618,6 +640,15 @@ describe('uploadAudioViaGrant', () => {
     const file = new File(['x'], 'notes.txt', { type: 'text/plain' })
 
     await expect(uploadAudioViaGrant(file)).rejects.toThrow('Unsupported format: .txt')
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+  })
+
+  it('says the restorer is busy when the grant request is throttled, and posts nothing', async () => {
+    const fetchMock = vi.fn().mockResolvedValueOnce(json(LAMBDA_THROTTLE_BODY, false, 429))
+    globalThis.fetch = fetchMock
+    const file = new File(['x'], 'a.wav', { type: 'audio/wav' })
+
+    await expect(uploadAudioViaGrant(file)).rejects.toThrow(BUSY_MESSAGE)
     expect(fetchMock).toHaveBeenCalledTimes(1)
   })
 
