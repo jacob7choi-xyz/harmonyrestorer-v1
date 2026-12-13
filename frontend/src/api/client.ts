@@ -57,18 +57,71 @@ const HTTP_TOO_MANY_REQUESTS = 429;
 
 const BUSY_MESSAGE = 'The restorer is busy with another recording. Try again in a minute.';
 
+interface Refusal {
+  error: Error;
+  /** True when the platform, not the app, refused the request because it is busy. */
+  busy: boolean;
+}
+
 /**
- * The backend's reason for a refused request, or a fallback naming the step.
+ * Reads a refused request: the backend's reason, or a fallback naming the step.
  *
  * A 429 with no `detail` comes from the platform, not the app: with one execution
  * environment (the Lambda deployment in ADR 009) a request sent while another runs
  * is refused before the app sees it. The app's own rate limit sends a `detail`.
  */
-async function backendError(res: Response, step: string): Promise<Error> {
+async function readRefusal(res: Response, step: string): Promise<Refusal> {
   const err = await res.json().catch(() => ({ detail: `${step} failed` }));
-  const fallback =
-    res.status === HTTP_TOO_MANY_REQUESTS ? BUSY_MESSAGE : `${step} failed (${res.status})`;
-  return new Error(err.detail ?? fallback);
+  const detail: string | undefined = err.detail ?? undefined;
+  const busy = res.status === HTTP_TOO_MANY_REQUESTS && detail === undefined;
+  const fallback = busy ? BUSY_MESSAGE : `${step} failed (${res.status})`;
+  return { error: new Error(detail ?? fallback), busy };
+}
+
+async function backendError(res: Response, step: string): Promise<Error> {
+  return (await readRefusal(res, step)).error;
+}
+
+// A start refused because the restorer is busy is sent again: the upload stays in
+// storage, and the backend accepts a start for 900 s after it (UPLOAD_START_SECONDS).
+// These are separate from the status polling's constants so that each can be tuned alone.
+const FIRST_START_RETRY_DELAY_MS = 1500;
+const MAX_START_RETRY_DELAY_MS = 10_000;
+const START_RETRY_LIMIT_MS = 120_000;
+
+/** Resolves after `ms`, or rejects with AbortError as soon as `signal` aborts. */
+function waitUnlessAborted(ms: number, signal?: AbortSignal): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const aborted = (): DOMException => new DOMException('Upload aborted', 'AbortError');
+    if (signal?.aborted) {
+      reject(aborted());
+      return;
+    }
+    // Runs only after the listener is added below, when timeoutId is already set
+    const onAbort = (): void => {
+      clearTimeout(timeoutId);
+      reject(aborted());
+    };
+    const timeoutId = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
+/** Starts the job for an uploaded file, sending the start again while the restorer is busy. */
+async function startUpload(uploadId: string, signal?: AbortSignal): Promise<UploadResponse> {
+  const startedAt = Date.now();
+  let delayMs = FIRST_START_RETRY_DELAY_MS;
+  for (;;) {
+    const res = await fetch(`${API_BASE}/uploads/${uploadId}/denoise`, { method: 'POST', signal });
+    if (res.ok) return res.json();
+    const refusal = await readRefusal(res, 'Upload');
+    if (!refusal.busy || Date.now() - startedAt >= START_RETRY_LIMIT_MS) throw refusal.error;
+    await waitUnlessAborted(delayMs, signal);
+    delayMs = Math.min(delayMs * 2, MAX_START_RETRY_DELAY_MS);
+  }
 }
 
 /** Posts the file to storage with the grant's fields; S3 requires the file last. */
@@ -109,13 +162,7 @@ export async function uploadAudioViaGrant(
   const grant: UploadGrant = await grantRes.json();
 
   await postToStorage(grant, file, signal);
-
-  const startRes = await fetch(`${API_BASE}/uploads/${grant.upload_id}/denoise`, {
-    method: 'POST',
-    signal,
-  });
-  if (!startRes.ok) throw await backendError(startRes, 'Upload');
-  return startRes.json();
+  return startUpload(grant.upload_id, signal);
 }
 
 export async function getJobStatus(
