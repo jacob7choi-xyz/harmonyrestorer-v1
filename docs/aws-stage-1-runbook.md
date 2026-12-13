@@ -47,7 +47,7 @@ WORK="$(mktemp -d)"
 
 `WORK` holds the JSON files the steps write. It is outside the repository.
 
-If a later step runs in a new shell, run this block again first. Values set by later steps (`COMMIT`, `DIGEST`, `VERSION`, `URL`) must be set again too; the steps that need them start with a check that stops when one is empty.
+If a later step runs in a new shell, run this block again first. Values set by later steps (`COMMIT`, `DIGEST`, `VERSION`, `URL`, `UPLOAD_BUCKET`) must be set again too; the steps that need them start with a check that stops when one is empty.
 
 ## 1. Budget
 
@@ -99,7 +99,7 @@ Undo: `"$AWS" sns delete-topic --topic-arn "$TOPIC_ARN"`
 
 ## 3. ECR repository
 
-ADR 009 decision 11: a private repository with scan on push and immutable tags. The function's execution role carries logging only, so the repository's policy lets Lambda pull the image; Lambda's page on container images says that for a function in the same account, "Only one side needs to allow access".
+ADR 009 decision 11: a private repository with scan on push and immutable tags. The function's execution role carries no ECR permission (logging here, and the upload bucket from step 13), so the repository's policy lets Lambda pull the image; Lambda's page on container images says that for a function in the same account, "Only one side needs to allow access".
 
 ```bash
 "$AWS" ecr create-repository --repository-name "$REPO" \
@@ -159,7 +159,7 @@ Undo: `"$AWS" ecr batch-delete-image --repository-name "$REPO" --image-ids image
 
 ## 5. Logs and execution role
 
-ADR 009 decision 13 and the security design: the function's log group keeps 14 days, and the execution role may use that log group only. AWS's managed policy `AWSLambdaBasicExecutionRole` (version v1, read on 2026-11-08) grants `logs:CreateLogGroup`, `logs:CreateLogStream` and `logs:PutLogEvents`, so all three are granted here, limited to this one log group. The log group is created here first so that its retention is set before the function writes to it.
+ADR 009 decision 13 and the security design: the function's log group keeps 14 days, and the execution role may use that log group only. Step 13 later gives it one prefix of the upload bucket and the listing of that bucket. AWS's managed policy `AWSLambdaBasicExecutionRole` (version v1, read on 2026-11-08) grants `logs:CreateLogGroup`, `logs:CreateLogStream` and `logs:PutLogEvents`, so all three are granted here, limited to this one log group. The log group is created here first so that its retention is set before the function writes to it.
 
 ```bash
 "$AWS" logs create-log-group --log-group-name "/aws/lambda/$FUNCTION"
@@ -648,4 +648,202 @@ gh api -X DELETE "repos/$GH_REPO/environments/aws-backend"
 
 ## 12. Taking it down
 
-In reverse order: the GitHub environment, the deploy role, the ECR rule and the OIDC provider (step 11), the function URL and its two permission statements (step 9), the alarms, the kill-switch function, its role and log group (step 8), the alias (step 7), the function (step 6), the execution role and log group (step 5), the images and repository (steps 3 and 4), the SNS topic (step 2) and the budget (step 1). Each step's undo command is given above. Removing the function URL alone (step 9's undo) removes the public endpoint and keeps everything else.
+In reverse order: the two upload-grant variables (step 13.3), the `upload-grants` role policy (13.2) and the upload bucket (13.1), then the GitHub environment, the deploy role, the ECR rule and the OIDC provider (step 11), the function URL and its two permission statements (step 9), the alarms, the kill-switch function, its role and log group (step 8), the alias (step 7), the function (step 6), the execution role and log group (step 5), the images and repository (steps 3 and 4), the SNS topic (step 2) and the budget (step 1). Each step's undo command is given above. Removing the function URL alone (step 9's undo) removes the public endpoint and keeps everything else.
+
+## 13. Upload grants (ADR 011)
+
+ADR 011 (`docs/adr/011-upload-grants.md`): uploads go to a private S3 bucket through presigned POSTs, so the hosted limit can rise from 4 MiB. This step creates the bucket, lets the execution role use one prefix of it and list it, and turns the grant routes on. The hosted limit stays at 4 MiB until every acceptance test below has passed and been recorded here.
+
+Run step 0's variable block first, then set the bucket's name. The bucket created on 2026-12-12 is `harmonyrestorer-uploads-2a46801d`; set it in every shell that runs a part of this step:
+
+```bash
+UPLOAD_BUCKET=harmonyrestorer-uploads-2a46801d
+```
+
+A new setup chooses its own name once instead, and records it here. Bucket names are global across all accounts, so it carries a random suffix:
+
+```bash
+UPLOAD_BUCKET="harmonyrestorer-uploads-$(openssl rand -hex 4)"
+echo "$UPLOAD_BUCKET"
+```
+
+The name must match the app's rule (lower-case letters, digits and inner hyphens, 3 to 63 characters; `backend/app/config.py`). Check it before anything uses it, because the app refuses to start with an invalid name:
+
+```bash
+UPLOAD_GRANTS=s3 UPLOAD_BUCKET="$UPLOAD_BUCKET" UPLOAD_DIR="$WORK/u" PROCESSED_DIR="$WORK/p" \
+  uv run --frozen python -c "import sys; sys.path.insert(0, 'backend'); from app.config import Settings; print(Settings().upload_bucket)"
+```
+
+### 13.1 Bucket
+
+Created in the function's region with object ownership "Bucket owner enforced" (ACLs disabled), then: all four Block Public Access settings, SSE-S3 stated explicitly, a policy that denies any request without TLS, objects under `uploads/` expiring after 1 day, and CORS for the site's origin with `POST` only. A new bucket is unversioned; the check confirms it.
+
+```bash
+"$AWS" s3api create-bucket --bucket "$UPLOAD_BUCKET" --region "$REGION" \
+  --object-ownership BucketOwnerEnforced --query Location --output text
+"$AWS" s3api put-public-access-block --bucket "$UPLOAD_BUCKET" \
+  --public-access-block-configuration \
+  BlockPublicAcls=true,IgnorePublicAcls=true,BlockPublicPolicy=true,RestrictPublicBuckets=true
+"$AWS" s3api put-bucket-encryption --bucket "$UPLOAD_BUCKET" \
+  --server-side-encryption-configuration \
+  '{"Rules":[{"ApplyServerSideEncryptionByDefault":{"SSEAlgorithm":"AES256"}}]}'
+
+cat > "$WORK/uploads-policy.json" <<EOF
+{
+  "Version": "2012-10-17",
+  "Statement": [{
+    "Sid": "DenyRequestsWithoutTLS",
+    "Effect": "Deny",
+    "Principal": "*",
+    "Action": "s3:*",
+    "Resource": ["arn:aws:s3:::$UPLOAD_BUCKET", "arn:aws:s3:::$UPLOAD_BUCKET/*"],
+    "Condition": {"Bool": {"aws:SecureTransport": "false"}}
+  }]
+}
+EOF
+"$AWS" s3api put-bucket-policy --bucket "$UPLOAD_BUCKET" --policy "file://$WORK/uploads-policy.json"
+
+cat > "$WORK/uploads-lifecycle.json" <<'EOF'
+{"Rules": [{
+  "ID": "expire-uploads",
+  "Status": "Enabled",
+  "Filter": {"Prefix": "uploads/"},
+  "Expiration": {"Days": 1},
+  "AbortIncompleteMultipartUpload": {"DaysAfterInitiation": 1}
+}]}
+EOF
+"$AWS" s3api put-bucket-lifecycle-configuration --bucket "$UPLOAD_BUCKET" \
+  --lifecycle-configuration "file://$WORK/uploads-lifecycle.json"
+
+cat > "$WORK/uploads-cors.json" <<EOF
+{"CORSRules": [{
+  "AllowedOrigins": ["$FRONTEND_ORIGIN"],
+  "AllowedMethods": ["POST"],
+  "MaxAgeSeconds": 3000
+}]}
+EOF
+"$AWS" s3api put-bucket-cors --bucket "$UPLOAD_BUCKET" --cors-configuration "file://$WORK/uploads-cors.json"
+```
+
+Check, each read back:
+
+```bash
+"$AWS" s3api get-public-access-block --bucket "$UPLOAD_BUCKET" --query PublicAccessBlockConfiguration
+"$AWS" s3api get-bucket-ownership-controls --bucket "$UPLOAD_BUCKET" --query "OwnershipControls.Rules[0].ObjectOwnership"
+"$AWS" s3api get-bucket-encryption --bucket "$UPLOAD_BUCKET" \
+  --query "ServerSideEncryptionConfiguration.Rules[0].ApplyServerSideEncryptionByDefault.SSEAlgorithm"
+"$AWS" s3api get-bucket-policy-status --bucket "$UPLOAD_BUCKET" --query PolicyStatus.IsPublic
+"$AWS" s3api get-bucket-versioning --bucket "$UPLOAD_BUCKET"
+"$AWS" s3api get-bucket-lifecycle-configuration --bucket "$UPLOAD_BUCKET" --query "Rules[0].[ID,Status,Expiration.Days]"
+"$AWS" s3api get-bucket-cors --bucket "$UPLOAD_BUCKET" --query "CORSRules[0].[AllowedOrigins,AllowedMethods]"
+```
+
+Expected: four `true` values; `BucketOwnerEnforced`; `AES256`; `false`; no `Status` (never versioned); `expire-uploads`, `Enabled`, `1`; the site's origin and `POST`.
+
+Done on 2026-12-12; each check printed the expected value.
+
+Undo: `"$AWS" s3 rm "s3://$UPLOAD_BUCKET" --recursive`, then `"$AWS" s3api delete-bucket --bucket "$UPLOAD_BUCKET"`.
+
+### 13.2 Execution role
+
+ADR 011 decision 8, as amended: three object actions on the `uploads/` prefix, plus `s3:ListBucket` on the bucket. `s3:PutObject` is needed to sign the POST; `s3:GetObject` covers `HeadObject`, the ranged read and the fetch; `s3:DeleteObject` the delete. `s3:ListBucket` is there so that a missing object returns 404: the S3 API reference for HeadObject and GetObject (Permissions section, read 2026-12-12) says that without `s3:ListBucket` a request for a key that does not exist returns 403, which the adapter reports as a storage failure (503) instead of a missing upload (404). What it adds: the role can list the keys, which are the upload IDs that ADR 011's Security section calls bearer secrets. With the object actions alone it could already read, replace or delete an upload whose ID it knows. The bucket holds only `uploads/`.
+
+```bash
+cat > "$WORK/exec-uploads.json" <<EOF
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "UploadObjects",
+      "Effect": "Allow",
+      "Action": ["s3:PutObject", "s3:GetObject", "s3:DeleteObject"],
+      "Resource": "arn:aws:s3:::$UPLOAD_BUCKET/uploads/*"
+    },
+    {
+      "Sid": "MissingObjectIs404",
+      "Effect": "Allow",
+      "Action": "s3:ListBucket",
+      "Resource": "arn:aws:s3:::$UPLOAD_BUCKET"
+    }
+  ]
+}
+EOF
+"$AWS" iam put-role-policy --role-name "$EXEC_ROLE" --policy-name upload-grants \
+  --policy-document "file://$WORK/exec-uploads.json"
+```
+
+Check: `"$AWS" iam get-role-policy --role-name "$EXEC_ROLE" --policy-name upload-grants --query "PolicyDocument.Statement[].[Sid,Action,Resource]"`
+
+Done on 2026-12-12; the check printed both statements.
+
+Undo: `"$AWS" iam delete-role-policy --role-name "$EXEC_ROLE" --policy-name upload-grants`
+
+### 13.3 Turning the routes on
+
+Needs the code from #77 and #78 deployed first (step 11's deploy job, approved in GitHub). `update-function-configuration --environment` replaces every variable, so the current set is read and the two new ones added to it. The hosted limit is not changed here.
+
+```bash
+"$AWS" lambda get-function-configuration --function-name "$FUNCTION" --query Environment > "$WORK/env-now.json"
+jq --arg bucket "$UPLOAD_BUCKET" '.Variables += {"UPLOAD_GRANTS": "s3", "UPLOAD_BUCKET": $bucket}' \
+  "$WORK/env-now.json" > "$WORK/env-grants.json"
+jq -r '.Variables | [.UPLOAD_GRANTS, .UPLOAD_BUCKET, .MAX_UPLOAD_BYTES] | @tsv' "$WORK/env-grants.json"
+"$AWS" lambda update-function-configuration --function-name "$FUNCTION" \
+  --environment "file://$WORK/env-grants.json" --query LastUpdateStatus --output text
+"$AWS" lambda wait function-updated-v2 --function-name "$FUNCTION"
+VERSION="$("$AWS" lambda publish-version --function-name "$FUNCTION" --query Version --output text)"
+```
+
+Warm the new version before the alias moves to it, so that its first start falls on this call rather than on a visitor's request. This is step 7's call with the version as the qualifier, as `scripts/deploy_lambda.sh` does; in a new shell, write step 7's `health-event.json` again first.
+
+```bash
+"$AWS" lambda invoke --function-name "$FUNCTION" --qualifier "$VERSION" \
+  --cli-binary-format raw-in-base64-out --cli-read-timeout 150 \
+  --payload "file://$WORK/health-event.json" "$WORK/warm-up.out" \
+  --query "[StatusCode,FunctionError]" --output text
+tr -d '\000' < "$WORK/warm-up.out"; echo
+```
+
+Move the alias only when this passes as in step 7: `200` and `None`, and the output contains `"status":"healthy"`.
+
+```bash
+"$AWS" lambda update-alias --function-name "$FUNCTION" --name "$ALIAS" \
+  --function-version "$VERSION" --query FunctionVersion --output text
+```
+
+Check: `curl -sS -o /dev/null -w "%{http_code}\n" "$URL/health"` prints 200, and a grant request returns 200 (acceptance test 1).
+
+Done on 2026-12-13 at about 04:05 UTC: version 16, with the same image as version 15, warmed healthy in about 16 s, and `live` moved from 15 to 16. The health check and a grant request returned 200.
+
+Undo: point the alias back at the previous version (`update-alias ... --function-version <previous>`; 15 for the change made on 2026-12-13) and warm it as in step 7, then remove the two variables the same way with `jq 'del(.Variables.UPLOAD_GRANTS, .Variables.UPLOAD_BUCKET)'`.
+
+### 13.4 Acceptance tests
+
+ADR 011's ten tests, run against the deployed function at the 4 MiB limit, with the result of each recorded here (status codes and S3 error codes, never ARNs). The commands send grant fields with `--form-string`, and the file as the last field.
+
+1. Size bounds: 0 bytes, 1 byte, exactly `MAX_UPLOAD_BYTES`, one byte over.
+2. A second POST with the same grant before it expires.
+3. A POST after the grant's expiry.
+4. A POST with a changed `x-amz-meta-ext`, and one with a changed `key`.
+5. Anonymous `GetObject` and `ListObjectsV2` on the bucket, and a request over plain HTTP.
+6. A CORS preflight from an origin other than the site's.
+7. Two starts of the same upload; a start of an upload that does not exist.
+8. A start refused because the backend is busy keeps the object, and a later start succeeds. On the function the refusal is Lambda's 429 (ADR 011, as amended on 2026-12-13).
+9. A recording of about five minutes, 5 to 10 MB, end to end through the grant routes, and its object gone afterwards. A file that size is over 4 MiB, so this one test runs after `MAX_UPLOAD_BYTES` alone is raised on the function (13.5, first part); the site keeps its 4 MB limit and direct uploads until the test passes.
+10. The lifecycle rule (13.1's check).
+
+Results, 2026-12-13 04:07 to 04:13 UTC, version 16, `MAX_UPLOAD_BYTES=4194304`:
+
+1. 0 bytes: 400 `EntityTooSmall`. 1 byte: 204. 4,194,304 bytes: 204. 4,194,305 bytes: 400 `EntityTooLarge`. Neither refused upload left an object.
+2. S3 accepted a second POST with the same grant within its lifetime and replaced the object (1 byte `x`, then `y`). A replacement during a start is caught only if its first 64 bytes differ: after the fetch, the start route checks that the file still starts with the bytes it checked before admission (`backend/app/routes/uploads.py:117-124`). A replacement with the same first 64 bytes is not caught by that check; it still goes through the decode and the duration cap, and the fetch stops past `MAX_UPLOAD_BYTES`.
+3. A POST 330 s after the grant was issued: 403 `AccessDenied`, "Policy expired."
+4. A changed `x-amz-meta-ext`, and a changed `key` (another UUID, another prefix): 403 `AccessDenied`, policy condition failed. No object written.
+5. Anonymous `GetObject` and `ListObjectsV2`: 403 `AccessDenied`. Signed requests from an administrator over plain HTTP: 403, "explicit deny in a resource-based policy"; the same requests over HTTPS succeed.
+6. Preflight from `https://example.com`: 403. From the site's origin: 200 with a matching `Access-Control-Allow-Origin`. A `PUT` preflight from the site's origin: 403.
+7. A start of an uploaded 1 s WAV: 200, job completed, object deleted. A second start: 404 "Upload not found". A start with a random UUID: 404. A start with `not-a-uuid`: 400. The 409 for two starts in one process is not reachable on the function: the start holds its request until inference ends, and reserved concurrency 1 makes Lambda refuse a concurrent request before the app sees it.
+8. A start sent while another job ran got Lambda's 429 (`ReservedFunctionConcurrentInvocationLimitExceeded`, with the site's `Access-Control-Allow-Origin`), its object stayed, and a later start of the same upload returned 200 and deleted the object. The app's admission 503, which the test first named, is not reachable on the function, for the same reason as the 409 in test 7.
+9. Not run yet (needs 13.5, first part).
+10. The configuration was read back in 13.1. A 1-byte object (`uploads/4f7a1fb7-3d9d-4311-a795-63dd36e3fad4`, last modified 04:07:30 UTC) was kept to confirm that S3 expires it.
+
+### 13.5 Raising the limit
+
+Not done yet. First part, after tests 1 to 8 and 10 pass: `MAX_UPLOAD_BYTES=52428800` on the function, the same way as in 13.3 (read the current set, change the one value, publish, warm the version, then move the alias), then test 9. Second part, after test 9 passes: in Vercel `VITE_MAX_UPLOAD_MB=50` and `VITE_UPLOAD_MODE=grant`, with the bucket's origin (`https://$UPLOAD_BUCKET.s3.amazonaws.com`) in the site's `connect-src`, then a rebuild of the site.
