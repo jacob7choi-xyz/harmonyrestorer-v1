@@ -75,7 +75,10 @@ class OptimizedConv1DSelfONN(nn.Module):
         self._initialize_weights()
 
     def _initialize_weights(self) -> None:
-        """Conservative He initialization for stable training."""
+        """LeCun-normal scale times 0.3: std = 0.3 * sqrt(1 / fan_in).
+
+        fan_in counts in_channels * kernel_size; the q power terms are not counted.
+        """
         fan_in = self.in_channels * self.kernel_size
         std = math.sqrt(1.0 / fan_in) * 0.3
         nn.init.normal_(self.conv_weights, 0, std)
