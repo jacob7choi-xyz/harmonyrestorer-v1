@@ -64,7 +64,7 @@ def test_upload_returns_job_id(client, mock_denoiser) -> None:
     assert data["status"] == "completed"
 
 
-def test_upload_leaves_no_temp_files(client, mock_denoiser):
+def test_upload_leaves_no_temp_files(client, mock_denoiser) -> None:
     """Atomic upload write: no .tmp files survive after a successful upload.
 
     The upload is written via temp file + atomic rename. The background task
@@ -83,7 +83,7 @@ def test_upload_leaves_no_temp_files(client, mock_denoiser):
     assert not new_tmp, f"Orphaned temp files after upload: {[f.name for f in new_tmp]}"
 
 
-def test_upload_write_failure_cleans_up_temp_file(client, monkeypatch, mock_decode):
+def test_upload_write_failure_cleans_up_temp_file(client, monkeypatch, mock_decode) -> None:
     """If writing the upload fails, no traces remain in the upload dir and 500 is returned."""
     before = set(settings.upload_dir.iterdir())
 
@@ -104,7 +104,7 @@ def test_upload_write_failure_cleans_up_temp_file(client, monkeypatch, mock_deco
     assert after == before, f"Upload dir changed after write failure: {after - before}"
 
 
-def test_upload_rejects_unsupported_format(client):
+def test_upload_rejects_unsupported_format(client) -> None:
     r = client.post(
         "/api/v1/denoise",
         files={"file": ("notes.txt", b"hello", "text/plain")},
@@ -146,7 +146,7 @@ def test_upload_rejects_file_one_byte_over_limit(client, monkeypatch) -> None:
     assert _job_counts() == {}
 
 
-def test_upload_rejects_missing_file(client):
+def test_upload_rejects_missing_file(client) -> None:
     r = client.post("/api/v1/denoise")
     assert r.status_code == 422  # FastAPI validation error
 
@@ -522,13 +522,13 @@ def test_status_after_processing(client, mock_denoiser) -> None:
     assert r.json()["download_url"] == f"/api/v1/download/{job_id}"
 
 
-def test_status_invalid_uuid(client):
+def test_status_invalid_uuid(client) -> None:
     r = client.get("/api/v1/status/not-a-uuid")
     assert r.status_code == 400
     assert r.json()["detail"] == "Invalid job ID"
 
 
-def test_status_nonexistent_job(client):
+def test_status_nonexistent_job(client) -> None:
     r = client.get("/api/v1/status/00000000-0000-0000-0000-000000000000")
     assert r.status_code == 404
 
@@ -536,7 +536,7 @@ def test_status_nonexistent_job(client):
 # --- Download ---
 
 
-def test_download_completed_job(client, mock_denoiser):
+def test_download_completed_job(client, mock_denoiser) -> None:
     r = client.post(
         "/api/v1/denoise",
         files={"file": ("test.wav", SMALL_WAV, "audio/wav")},
@@ -562,7 +562,7 @@ def test_download_not_completed(client) -> None:
     assert r.status_code == 400
 
 
-def test_download_invalid_uuid(client):
+def test_download_invalid_uuid(client) -> None:
     r = client.get("/api/v1/download/not-a-valid-uuid")
     assert r.status_code == 400
 

@@ -28,8 +28,9 @@ and this check concerns the run's inputs. The protocol digest is not part of it:
 protocol.
 
 The walk manifest is read by this module's own reader, not the systems stage's. The walk writes
-`audit_trail_sha256` from PR #30 on, and the report requires it: without the key the training
-screen gate fails, so the stratum is withheld. The screen gate also checks every manifest
+`audit_trail_sha256` (manifests written before the key existed lack it), and the report
+requires it: without the key the training screen gate fails, so the stratum is withheld. The
+screen gate also checks every manifest
 admission against the walk's own record. The partition must equal the walk's partition plan at the
 admission's position, the cluster must equal the one the pinned universe gives for the identifier,
 and the admitted audit line must carry the same digests, samples, partition and position. The
