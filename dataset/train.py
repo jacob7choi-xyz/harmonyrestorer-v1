@@ -19,6 +19,10 @@ selection_metric) is the lowest so far, counting the checkpoint a resumed run co
 so a resumed run's directory may hold no best.pt. A resumed run writes its own history.jsonl,
 so selecting across a run's parts reads every part's record.
 
+An epoch that ends with non-finite weights, a non-finite selection metric or a collapsed AMP
+gradient scale is not saved: the run stops with exit code 3 (EXIT_DIVERGED), and its latest
+checkpoint is its last healthy epoch. A checkpoint with non-finite weights is not resumed.
+
 Usage:
     python -m dataset.train --pairs data/pairs/ --checkpoint-dir data/training_runs/a --epochs 100
     python -m dataset.train --pairs data/pairs/ --checkpoint-dir data/training_runs/b \
@@ -79,6 +83,45 @@ SELECTION_METRIC = "validation_temporal_spectral"
 
 class TrainingSetupError(ValueError):
     """Raised when a training run is refused before it writes anything."""
+
+
+# main's exit code for a diverged run. A runner never resumes after it; other failures exit
+# 1 (a refusal or an uncaught exception) or 2 (an argument error), or end by a signal.
+EXIT_DIVERGED = 3
+# GradScaler starts at 2**16 and halves on every overflow. With torch 2.14.1 on the CPU, a scale
+# that reaches 0 turns the next finite step into NaN weights while the scaler reports no
+# overflow (the CUDA kernels were not tried), so a scale below 1, more than 16 net halvings, is
+# treated as a collapse before it gets there.
+_MIN_GRAD_SCALE = 1.0
+
+
+class TrainingDivergedError(RuntimeError):
+    """Raised when an epoch ends diverged; that epoch is not saved."""
+
+
+def divergence(
+    models: dict[str, nn.Module], metric: float, scaler: torch.amp.GradScaler | None
+) -> list[str]:
+    """What, if anything, shows that training has diverged at the end of an epoch.
+
+    Args:
+        models: The models whose weights must all be finite, by name.
+        metric: The epoch's selection metric, which must be finite.
+        scaler: The AMP gradient scaler, whose scale must not have collapsed; None without AMP.
+
+    Returns:
+        One description per problem found; empty when the epoch is healthy.
+    """
+    problems = [
+        f"{name} has non-finite weights"
+        for name, model in models.items()
+        if not all(torch.isfinite(p).all() for p in model.parameters())
+    ]
+    if not math.isfinite(metric):
+        problems.append(f"the selection metric is {metric}")
+    if scaler is not None and scaler.get_scale() < _MIN_GRAD_SCALE:
+        problems.append(f"the gradient scale fell to {scaler.get_scale()}")
+    return problems
 
 
 def check_outputs(checkpoint_dir: Path, resume_path: Path | None) -> None:
@@ -464,6 +507,10 @@ def _load_checkpoint(
 
     Returns:
         Tuple of (start_epoch, best_val_loss).
+
+    Raises:
+        ValueError: If the checkpoint lacks a key it needs.
+        TrainingSetupError: If its weights are not all finite, so a diverged run is not resumed.
     """
     checkpoint = torch.load(path, map_location=device, weights_only=True)
     try:
@@ -475,6 +522,9 @@ def _load_checkpoint(
         best_val_loss = checkpoint["best_val_loss"]
     except KeyError as e:
         raise ValueError(f"Corrupt checkpoint {path}, missing key: {e}") from e
+    non_finite = divergence({"generator": generator, "discriminator": discriminator}, 0.0, None)
+    if non_finite:
+        raise TrainingSetupError(f"{path} is not resumed: " + "; ".join(non_finite))
     if checkpoint.get("selection_metric") != SELECTION_METRIC:
         logger.warning(
             "%s does not record %s as its selection metric, so its best loss %.4f is not "
@@ -558,7 +608,15 @@ def _end_epoch(run: _Run, record: _EpochRecord, best_val_loss: float) -> float:
 
     Returns:
         The lowest selection metric after this epoch.
+
+    Raises:
+        TrainingDivergedError: If the epoch ended diverged. Nothing of the epoch is saved, so
+            the latest checkpoint is the last healthy epoch.
     """
+    models = {"generator": run.generator, "discriminator": run.discriminator}
+    problems = divergence(models, record.selection_metric, run.scaler)
+    if problems:
+        raise TrainingDivergedError(f"epoch {record.epoch}: " + "; ".join(problems))
     line = asdict(record)
     improved = record.selection_metric < best_val_loss
     if improved:
@@ -736,6 +794,8 @@ def train(
             options do not fit together, or the resumed checkpoint has already reached
             `epochs`. Nothing is written in these cases.
         PairGenerationError: If `verify` refuses the run. Nothing is written.
+        TrainingDivergedError: If an epoch ends diverged. That epoch is not saved, so the
+            run's latest checkpoint is its last healthy epoch.
     """
     check_outputs(checkpoint_dir, resume_path)
     check_verified_source(
@@ -1054,6 +1114,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     except (TrainingSetupError, PairGenerationError) as e:
         logger.error("Training refused: %s", e)
         return 1
+    except TrainingDivergedError as e:
+        logger.error("Training diverged and stopped: %s", e)
+        return EXIT_DIVERGED
     return 0
 
 
