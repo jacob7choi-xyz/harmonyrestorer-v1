@@ -276,6 +276,20 @@ def _seed(seed: int | None) -> torch.Generator | None:
     return torch.Generator().manual_seed(seed)
 
 
+def _seed_epoch(seed: int | None, epoch: int, loader_generator: torch.Generator | None) -> None:
+    """Seed one epoch from the run's seed and the epoch's index; without a seed, do nothing.
+
+    Each epoch's pair order (the loader's own generator, which also seeds its workers) and its
+    other draws, such as dropout, then depend on the seed and the epoch alone, so a part resumed
+    at epoch k draws as epoch k of an uninterrupted run. Epoch 0 is seeded with the seed itself.
+    Whether the draws repeat exactly on a GPU was not tested.
+    """
+    if seed is None or loader_generator is None:
+        return
+    torch.manual_seed(seed + epoch)
+    loader_generator.manual_seed(seed + epoch)
+
+
 def _datasets(
     pairs_dir: Path, val_pairs_dir: Path | None, val_split: float | None
 ) -> tuple[AnalogAudioDataset | Subset, AnalogAudioDataset | Subset]:
@@ -865,8 +879,9 @@ def train(
         val_pairs_dir: Separate validation directory inside the verified run.
         verify_root: Root of the pair run that `verify` checks before any pair is read.
         run_sha256: The run manifest's expected SHA-256, from outside the run.
-        seed: Seeds torch before the models are built and the training loader's shuffling.
-            A resumed run seeds again from it; no random state is saved in checkpoints.
+        seed: Seeds torch before the models are built, and each epoch from the seed plus the
+            epoch's index (see _seed_epoch), so a resumed part draws as an uninterrupted run
+            would. No random state is saved in checkpoints.
 
     Raises:
         TrainingSetupError: If `checkpoint_dir` exists, `resume_path` is not a file, the pair
@@ -1003,6 +1018,7 @@ def train(
     logger.info("Starting training for %d epochs (from epoch %d)", epochs, start_epoch)
 
     for epoch in range(start_epoch, epochs):
+        _seed_epoch(seed, epoch, loader_generator)
         epoch_start = time.monotonic()
 
         train_losses = train_epoch(

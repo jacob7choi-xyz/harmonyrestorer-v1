@@ -717,3 +717,41 @@ class TestRunIdentity:
 
         assert (tmp_path / "run_r1" / "epoch_0002.pt").exists()
         assert "names no run" in caplog.text
+
+
+class TestEpochSeed:
+    """Each epoch's randomness comes from the seed and the epoch, so a restart does not replay."""
+
+    def test_a_resumed_part_draws_as_the_uninterrupted_run_does(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A part resumed at epoch 3 shuffles and draws as epoch 3 of an unbroken run."""
+        pairs = _pairs(tmp_path / "pairs")
+        draws: list[tuple[list[int], torch.Tensor]] = []
+
+        def recording_epoch(*args: object, **_kwargs: object) -> dict[str, float]:
+            dataloader = args[5]
+            assert isinstance(dataloader, torch.utils.data.DataLoader)
+            draws.append((list(dataloader.sampler), torch.rand(3)))
+            return _losses(9.0)
+
+        monkeypatch.setattr(train_module, "train_epoch", recording_epoch)
+        monkeypatch.setattr(train_module, "validate", lambda *_a, **_k: _losses(9.0))
+        train(pairs, tmp_path / "whole", epochs=3, batch_size=1, seed=5)
+        whole = list(draws)
+        draws.clear()
+        train(pairs, tmp_path / "part", epochs=2, batch_size=1, seed=5)
+        draws.clear()
+
+        train(
+            pairs,
+            tmp_path / "part_r1",
+            epochs=3,
+            batch_size=1,
+            seed=5,
+            resume_path=tmp_path / "part" / "epoch_0002.pt",
+        )
+
+        assert whole[0][0] != whole[1][0]
+        assert draws[0][0] == whole[2][0]
+        assert torch.equal(draws[0][1], whole[2][1])
