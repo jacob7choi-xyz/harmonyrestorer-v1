@@ -421,3 +421,337 @@ class TestResumedHistory:
 
         assert "does not record validation_temporal_spectral" in caplog.text
         assert _load(resumed / "best.pt")["epoch"] == 2
+
+
+def _poison_second_epoch(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Training whose second epoch leaves NaN in the generator, as a collapsed AMP scale does."""
+    calls: list[int] = []
+
+    def poisoning_epoch(generator: torch.nn.Module, *_a: object, **_k: object) -> dict[str, float]:
+        calls.append(1)
+        if len(calls) == 2:
+            with torch.no_grad():
+                next(generator.parameters()).fill_(float("nan"))
+        return _losses(9.0)
+
+    monkeypatch.setattr(train_module, "train_epoch", poisoning_epoch)
+    monkeypatch.setattr(train_module, "validate", lambda *_a, **_k: _losses(9.0))
+
+
+def _collapse(scaler: torch.amp.GradScaler, model: torch.nn.Module) -> None:
+    """Overflow every step until the scale is 0, as a run of float16 overflows would."""
+    optimizer = torch.optim.AdamW(model.parameters())
+    while scaler.get_scale() > 0:
+        optimizer.zero_grad()
+        scaler.scale((model(torch.ones(1, 2)) * float("inf")).sum()).backward()
+        scaler.step(optimizer)
+        scaler.update()
+
+
+class TestDivergence:
+    """A run that has diverged stops before it saves the epoch, so no checkpoint holds it."""
+
+    def test_a_non_finite_metric_stops_the_run_before_the_epoch_is_saved(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Epoch 2's metric is NaN: epoch 1 stays the last checkpoint, record and best."""
+        pairs = _pairs(tmp_path / "pairs")
+        run = tmp_path / "run"
+        _script(monkeypatch, [_losses(9.0), _losses(9.0, temporal=float("nan")), _losses(9.0)])
+
+        with pytest.raises(train_module.TrainingDivergedError, match="selection metric"):
+            train(pairs, run, epochs=3, batch_size=1)
+
+        assert (run / "epoch_0001.pt").exists()
+        assert not (run / "epoch_0002.pt").exists()
+        assert [line["epoch"] for line in _history(run)] == [1]
+        assert _load(run / "best.pt")["epoch"] == 1
+        assert not (run / "final.pt").exists()
+
+    def test_non_finite_weights_stop_the_run_before_the_epoch_is_saved(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """NaN weights after epoch 2 are not saved, and epoch 1's checkpoint stays finite."""
+        pairs = _pairs(tmp_path / "pairs")
+        run = tmp_path / "run"
+        _poison_second_epoch(monkeypatch)
+
+        with pytest.raises(train_module.TrainingDivergedError, match="generator"):
+            train(pairs, run, epochs=3, batch_size=1)
+
+        assert not (run / "epoch_0002.pt").exists()
+        weights = _load(run / "epoch_0001.pt")["generator_state_dict"]
+        assert isinstance(weights, dict)
+        assert all(torch.isfinite(value).all() for value in weights.values())
+
+    def test_a_collapsed_scale_is_caught_before_and_after_it_poisons_the_weights(self) -> None:
+        """At scale 0 one finite step writes NaN weights; both states are reported."""
+        model = torch.nn.Linear(2, 1)
+        scaler = torch.amp.GradScaler("cpu", init_scale=2.0**16)
+        _collapse(scaler, model)
+        models = {"generator": model}
+
+        assert any("scale" in problem for problem in train_module.divergence(models, 1.0, scaler))
+
+        optimizer = torch.optim.AdamW(model.parameters())
+        optimizer.zero_grad()
+        scaler.scale(model(torch.ones(1, 2)).sum()).backward()
+        scaler.step(optimizer)
+        assert not all(torch.isfinite(p).all() for p in model.parameters())
+        assert any("generator" in problem for problem in train_module.divergence(models, 1.0, None))
+
+    def test_a_healthy_epoch_reports_nothing(self) -> None:
+        """Finite weights, a finite metric and a scale the timing run reached are not flagged."""
+        scaler = torch.amp.GradScaler("cpu", init_scale=256.0)
+
+        assert train_module.divergence({"generator": torch.nn.Linear(2, 1)}, 0.2, scaler) == []
+
+    def test_main_exits_with_its_own_code_and_logs_an_error(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """A diverged run is told apart from a refused one, so a restart is not tried."""
+        pairs = _pairs(tmp_path / "pairs")
+        _script(monkeypatch, [_losses(9.0, temporal=float("nan")), _losses(9.0)])
+        run = str(tmp_path / "run")
+
+        code = main(["--pairs", str(pairs), "--checkpoint-dir", run, "--epochs", "2"])
+
+        assert code == train_module.EXIT_DIVERGED
+        assert code not in (0, 1)
+        assert any(r.levelname == "ERROR" and "diverged" in r.message for r in caplog.records)
+
+    def test_a_resume_from_non_finite_weights_is_refused_before_anything_is_made(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A checkpoint holding NaN weights is not trained on, and no directory is created."""
+        pairs = _pairs(tmp_path / "pairs")
+        first, resumed = tmp_path / "run", tmp_path / "run_r1"
+        _script(monkeypatch, [_losses(9.0), _losses(9.0)])
+        train(pairs, first, epochs=1, batch_size=1)
+        bad = _load(first / "epoch_0001.pt")
+        weights = bad["generator_state_dict"]
+        assert isinstance(weights, dict)
+        next(iter(weights.values())).fill_(float("nan"))
+        torch.save(bad, tmp_path / "bad.pt")
+
+        with pytest.raises(train_module.TrainingSetupError, match="non-finite"):
+            train(pairs, resumed, epochs=2, batch_size=1, resume_path=tmp_path / "bad.pt")
+
+        assert not resumed.exists()
+
+
+def _run_with(tmp_path: Path, scaler: torch.amp.GradScaler | None) -> train_module._Run:
+    """A run's saving state as train builds it, with real models and the given scaler."""
+    generator, discriminator = (
+        train_module.OpGANGenerator(q=3),
+        train_module.OpGANDiscriminator(q=2),
+    )
+    run_dir = tmp_path / "run"
+    run_dir.mkdir()
+    return train_module._Run(
+        run_dir,
+        generator,
+        discriminator,
+        torch.optim.AdamW(generator.parameters()),
+        torch.optim.AdamW(discriminator.parameters()),
+        scaler,
+    )
+
+
+def _record(epoch: int) -> train_module._EpochRecord:
+    return train_module._EpochRecord(epoch, 1.0, _losses(9.0), _losses(9.0), 15.0)
+
+
+class TestDivergedEpochIsNotSaved:
+    """The end of an epoch checks the scaler and both models before anything is written."""
+
+    def test_a_collapsed_scale_stops_the_epoch_before_its_checkpoint(self, tmp_path: Path) -> None:
+        """The scaler CUDA runs use, collapsed: no checkpoint and no history line are written."""
+        scaler = torch.amp.GradScaler("cpu", init_scale=2.0**16)
+        _collapse(scaler, torch.nn.Linear(2, 1))
+        run = _run_with(tmp_path, scaler)
+
+        with pytest.raises(train_module.TrainingDivergedError, match="gradient scale"):
+            train_module._end_epoch(run, _record(4), float("inf"))
+
+        assert list(run.checkpoint_dir.iterdir()) == []
+        assert run.history == []
+
+    def test_non_finite_discriminator_weights_stop_the_epoch(self, tmp_path: Path) -> None:
+        """The discriminator is checked as well as the generator."""
+        run = _run_with(tmp_path, None)
+        with torch.no_grad():
+            next(run.discriminator.parameters()).fill_(float("inf"))
+
+        with pytest.raises(train_module.TrainingDivergedError, match="discriminator"):
+            train_module._end_epoch(run, _record(4), float("inf"))
+
+        assert list(run.checkpoint_dir.iterdir()) == []
+
+    def test_a_healthy_scale_lets_the_epoch_be_saved(self, tmp_path: Path) -> None:
+        """At the scale the T4 timing run ended on, 256, the epoch is saved as before."""
+        run = _run_with(tmp_path, torch.amp.GradScaler("cpu", init_scale=256.0))
+
+        train_module._end_epoch(run, _record(4), float("inf"))
+
+        assert (run.checkpoint_dir / "epoch_0004.pt").exists()
+
+
+def _verified_run(root: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Path, Path, Path]:
+    """Two arms' training sides and one validation side in a run root that verify accepts."""
+    monkeypatch.setattr(train_module, "verify", lambda *_a, **_k: 1)
+    synthetic = _pairs(root / "synthetic" / "training")
+    mixed = _pairs(root / "mixed" / "training")
+    return synthetic, mixed, _pairs(root / "mixed" / "validation")
+
+
+class TestRunIdentity:
+    """Every checkpoint names the run it belongs to, and a resume must match it."""
+
+    def test_a_verified_run_records_its_sides_relative_to_the_run_root(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Paths inside the verified run are relative, so the record holds on another machine."""
+        root = tmp_path / "pairs_v2"
+        synthetic, _mixed, validation = _verified_run(root, monkeypatch)
+        _script(monkeypatch, [_losses(9.0)])
+
+        train(
+            synthetic,
+            tmp_path / "run",
+            epochs=1,
+            batch_size=1,
+            val_pairs_dir=validation,
+            verify_root=root,
+            run_sha256="a" * 64,
+            seed=7,
+        )
+
+        assert _load(tmp_path / "run" / "epoch_0001.pt")["run_identity"] == {
+            "run_sha256": "a" * 64,
+            "pairs": "synthetic/training",
+            "val_pairs": "mixed/validation",
+            "seed": 7,
+        }
+
+    def test_a_resume_into_the_other_arm_is_refused_before_anything_is_made(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A synthetic checkpoint given to a mixed run is not trained on."""
+        root = tmp_path / "pairs_v2"
+        synthetic, mixed, validation = _verified_run(root, monkeypatch)
+        _script(monkeypatch, [_losses(9.0), _losses(9.0)])
+        sides = {"val_pairs_dir": validation, "verify_root": root, "run_sha256": "a" * 64}
+        train(synthetic, tmp_path / "syn", epochs=1, batch_size=1, seed=7, **sides)
+
+        with pytest.raises(train_module.TrainingSetupError, match="pairs"):
+            train(
+                mixed,
+                tmp_path / "mix_r1",
+                epochs=2,
+                batch_size=1,
+                seed=7,
+                resume_path=tmp_path / "syn" / "epoch_0001.pt",
+                **sides,
+            )
+
+        assert not (tmp_path / "mix_r1").exists()
+
+    def test_a_resume_with_another_seed_is_refused(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The seed is part of the run, so a part with another seed would be another run."""
+        pairs = _pairs(tmp_path / "pairs")
+        _script(monkeypatch, [_losses(9.0), _losses(9.0)])
+        train(pairs, tmp_path / "run", epochs=1, batch_size=1, seed=7)
+
+        with pytest.raises(train_module.TrainingSetupError, match="seed"):
+            train(
+                pairs,
+                tmp_path / "run_r1",
+                epochs=2,
+                batch_size=1,
+                seed=8,
+                resume_path=tmp_path / "run" / "epoch_0001.pt",
+            )
+
+        assert not (tmp_path / "run_r1").exists()
+
+    def test_a_verified_run_refuses_a_checkpoint_that_names_no_run(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A checkpoint from before run identities cannot be shown to match, so it is refused."""
+        root = tmp_path / "pairs_v2"
+        synthetic, _mixed, validation = _verified_run(root, monkeypatch)
+        _script(monkeypatch, [_losses(9.0), _losses(9.0)])
+        sides = {"val_pairs_dir": validation, "verify_root": root, "run_sha256": "a" * 64}
+        train(synthetic, tmp_path / "run", epochs=1, batch_size=1, **sides)
+        old = _load(tmp_path / "run" / "epoch_0001.pt")
+        old.pop("run_identity", None)
+        torch.save(old, tmp_path / "old.pt")
+
+        with pytest.raises(train_module.TrainingSetupError, match="names no run"):
+            train(
+                synthetic,
+                tmp_path / "run_r1",
+                epochs=2,
+                batch_size=1,
+                resume_path=tmp_path / "old.pt",
+                **sides,
+            )
+
+        assert not (tmp_path / "run_r1").exists()
+
+    def test_an_unverified_run_resumes_an_older_checkpoint_with_a_warning(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """Runs on unverified pairs keep resuming checkpoints made before identities existed."""
+        pairs = _pairs(tmp_path / "pairs")
+        _script(monkeypatch, [_losses(9.0), _losses(9.0)])
+        train(pairs, tmp_path / "run", epochs=1, batch_size=1)
+        old = _load(tmp_path / "run" / "epoch_0001.pt")
+        old.pop("run_identity", None)
+        torch.save(old, tmp_path / "old.pt")
+
+        train(pairs, tmp_path / "run_r1", epochs=2, batch_size=1, resume_path=tmp_path / "old.pt")
+
+        assert (tmp_path / "run_r1" / "epoch_0002.pt").exists()
+        assert "names no run" in caplog.text
+
+
+class TestEpochSeed:
+    """Each epoch's randomness comes from the seed and the epoch, so a restart does not replay."""
+
+    def test_a_resumed_part_draws_as_the_uninterrupted_run_does(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A part resumed at epoch 3 shuffles and draws as epoch 3 of an unbroken run."""
+        pairs = _pairs(tmp_path / "pairs")
+        draws: list[tuple[list[int], torch.Tensor]] = []
+
+        def recording_epoch(*args: object, **_kwargs: object) -> dict[str, float]:
+            dataloader = args[5]
+            assert isinstance(dataloader, torch.utils.data.DataLoader)
+            draws.append((list(dataloader.sampler), torch.rand(3)))
+            return _losses(9.0)
+
+        monkeypatch.setattr(train_module, "train_epoch", recording_epoch)
+        monkeypatch.setattr(train_module, "validate", lambda *_a, **_k: _losses(9.0))
+        train(pairs, tmp_path / "whole", epochs=3, batch_size=1, seed=5)
+        whole = list(draws)
+        draws.clear()
+        train(pairs, tmp_path / "part", epochs=2, batch_size=1, seed=5)
+        draws.clear()
+
+        train(
+            pairs,
+            tmp_path / "part_r1",
+            epochs=3,
+            batch_size=1,
+            seed=5,
+            resume_path=tmp_path / "part" / "epoch_0002.pt",
+        )
+
+        assert whole[0][0] != whole[1][0]
+        assert draws[0][0] == whole[2][0]
+        assert torch.equal(draws[0][1], whole[2][1])

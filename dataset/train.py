@@ -19,6 +19,13 @@ selection_metric) is the lowest so far, counting the checkpoint a resumed run co
 so a resumed run's directory may hold no best.pt. A resumed run writes its own history.jsonl,
 so selecting across a run's parts reads every part's record.
 
+An epoch that ends with non-finite weights, a non-finite selection metric or a collapsed AMP
+gradient scale is not saved: the run stops with exit code 3 (EXIT_DIVERGED), and its latest
+checkpoint is its last healthy epoch. A checkpoint with non-finite weights is not resumed.
+
+Every checkpoint records the run it belongs to (see run_identity): the verified run's SHA-256,
+the training and validation sides and the seed. A resume whose run differs is refused.
+
 Usage:
     python -m dataset.train --pairs data/pairs/ --checkpoint-dir data/training_runs/a --epochs 100
     python -m dataset.train --pairs data/pairs/ --checkpoint-dir data/training_runs/b \
@@ -79,6 +86,112 @@ SELECTION_METRIC = "validation_temporal_spectral"
 
 class TrainingSetupError(ValueError):
     """Raised when a training run is refused before it writes anything."""
+
+
+# main's exit code for a diverged run. A runner never resumes after it; other failures exit
+# 1 (a refusal or an uncaught exception) or 2 (an argument error), or end by a signal.
+EXIT_DIVERGED = 3
+# GradScaler starts at 2**16 and halves on every overflow. With torch 2.14.1 on the CPU, a scale
+# that reaches 0 turns the next finite step into NaN weights while the scaler reports no
+# overflow (the CUDA kernels were not tried), so a scale below 1, more than 16 net halvings, is
+# treated as a collapse before it gets there.
+_MIN_GRAD_SCALE = 1.0
+
+
+class TrainingDivergedError(RuntimeError):
+    """Raised when an epoch ends diverged; that epoch is not saved."""
+
+
+def divergence(
+    models: dict[str, nn.Module], metric: float, scaler: torch.amp.GradScaler | None
+) -> list[str]:
+    """What, if anything, shows that training has diverged at the end of an epoch.
+
+    Args:
+        models: The models whose weights must all be finite, by name.
+        metric: The epoch's selection metric, which must be finite.
+        scaler: The AMP gradient scaler, whose scale must not have collapsed; None without AMP.
+
+    Returns:
+        One description per problem found; empty when the epoch is healthy.
+    """
+    problems = [
+        f"{name} has non-finite weights"
+        for name, model in models.items()
+        if not all(torch.isfinite(p).all() for p in model.parameters())
+    ]
+    if not math.isfinite(metric):
+        problems.append(f"the selection metric is {metric}")
+    if scaler is not None and scaler.get_scale() < _MIN_GRAD_SCALE:
+        problems.append(f"the gradient scale fell to {scaler.get_scale()}")
+    return problems
+
+
+def run_identity(
+    pairs_dir: Path,
+    val_pairs_dir: Path | None,
+    verify_root: Path | None,
+    run_sha256: str | None,
+    seed: int | None,
+) -> dict[str, object]:
+    """What every checkpoint records about the run it belongs to.
+
+    Sides inside a verified run are recorded relative to its root, so a checkpoint made on one
+    machine matches the same run on another; other pair directories are recorded resolved.
+
+    Args:
+        pairs_dir: The training pairs.
+        val_pairs_dir: The separate validation pairs, if any.
+        verify_root: The verified run's root, if the pairs come from one.
+        run_sha256: The verified run's manifest SHA-256, if any.
+        seed: The run's seed, if any.
+
+    Returns:
+        The run's SHA-256, training and validation sides, and seed.
+    """
+
+    def side(path: Path | None) -> str | None:
+        if path is None:
+            return None
+        if verify_root is None:
+            return str(path.resolve())
+        return path.resolve().relative_to(verify_root.resolve()).as_posix()
+
+    return {
+        "run_sha256": run_sha256,
+        "pairs": side(pairs_dir),
+        "val_pairs": side(val_pairs_dir),
+        "seed": seed,
+    }
+
+
+def check_run_identity(path: Path, recorded: object, expected: dict[str, object]) -> None:
+    """Refuse to resume a checkpoint that belongs to another run.
+
+    A checkpoint that names no run was made before identities were recorded. It is refused for
+    a verified run, where a mix-up of arms is what this guards against, and resumed with a
+    warning otherwise, so older unverified runs can still be continued.
+
+    Args:
+        path: The checkpoint being resumed.
+        recorded: Its stored run identity, or None if it has none.
+        expected: The identity of the run resuming it (see run_identity).
+
+    Raises:
+        TrainingSetupError: If the identities differ, or a verified run is given a checkpoint
+            that names no run.
+    """
+    if not isinstance(recorded, dict):
+        message = f"{path} names no run, so it cannot be shown to belong to this one"
+        if expected["run_sha256"] is not None:
+            raise TrainingSetupError(message)
+        logger.warning("%s; resumed because these pairs are not from a verified run", message)
+        return
+    differing = sorted(key for key in expected if recorded.get(key) != expected[key])
+    if differing:
+        raise TrainingSetupError(
+            f"{path} belongs to another run; these differ from this run's: {', '.join(differing)}"
+        )
 
 
 def check_outputs(checkpoint_dir: Path, resume_path: Path | None) -> None:
@@ -161,6 +274,20 @@ def _seed(seed: int | None) -> torch.Generator | None:
         return None
     torch.manual_seed(seed)
     return torch.Generator().manual_seed(seed)
+
+
+def _seed_epoch(seed: int | None, epoch: int, loader_generator: torch.Generator | None) -> None:
+    """Seed one epoch from the run's seed and the epoch's index; without a seed, do nothing.
+
+    Each epoch's pair order (the loader's own generator, which also seeds its workers) and its
+    other draws, such as dropout, then depend on the seed and the epoch alone, so a part resumed
+    at epoch k draws as epoch k of an uninterrupted run. Epoch 0 is seeded with the seed itself.
+    Whether the draws repeat exactly on a GPU was not tested.
+    """
+    if seed is None or loader_generator is None:
+        return
+    torch.manual_seed(seed + epoch)
+    loader_generator.manual_seed(seed + epoch)
 
 
 def _datasets(
@@ -419,6 +546,7 @@ def _save_checkpoint(
     best_val_loss: float,
     scaler: torch.amp.GradScaler | None = None,
     epoch_record: dict[str, object] | None = None,
+    run_identity: dict[str, object] | None = None,
 ) -> None:
     """Save a training checkpoint atomically: temp file, flush, fsync, then replace."""
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -435,6 +563,8 @@ def _save_checkpoint(
         data["scaler_state_dict"] = scaler.state_dict()
     if epoch_record is not None:
         data["epoch_record"] = epoch_record
+    if run_identity is not None:
+        data["run_identity"] = run_identity
     tmp_fd, tmp_path = tempfile.mkstemp(prefix=f".{path.stem}.", suffix=".pt.tmp", dir=path.parent)
     try:
         # fsync before the replace, as the atomic-write rule asks. On macOS fsync hands the data
@@ -459,11 +589,17 @@ def _load_checkpoint(
     optimizer_d: torch.optim.Optimizer,
     device: torch.device,
     scaler: torch.amp.GradScaler | None = None,
+    identity: dict[str, object] | None = None,
 ) -> tuple[int, float]:
     """Load training checkpoint.
 
     Returns:
         Tuple of (start_epoch, best_val_loss).
+
+    Raises:
+        ValueError: If the checkpoint lacks a key it needs.
+        TrainingSetupError: If its weights are not all finite, so a diverged run is not resumed,
+            or it belongs to another run than `identity` (see check_run_identity).
     """
     checkpoint = torch.load(path, map_location=device, weights_only=True)
     try:
@@ -475,6 +611,11 @@ def _load_checkpoint(
         best_val_loss = checkpoint["best_val_loss"]
     except KeyError as e:
         raise ValueError(f"Corrupt checkpoint {path}, missing key: {e}") from e
+    non_finite = divergence({"generator": generator, "discriminator": discriminator}, 0.0, None)
+    if non_finite:
+        raise TrainingSetupError(f"{path} is not resumed: " + "; ".join(non_finite))
+    if identity is not None:
+        check_run_identity(path, checkpoint.get("run_identity"), identity)
     if checkpoint.get("selection_metric") != SELECTION_METRIC:
         logger.warning(
             "%s does not record %s as its selection metric, so its best loss %.4f is not "
@@ -500,6 +641,7 @@ class _Run:
     optimizer_g: torch.optim.Optimizer
     optimizer_d: torch.optim.Optimizer
     scaler: torch.amp.GradScaler | None
+    identity: dict[str, object] | None = None
     history: list[dict[str, object]] = field(default_factory=list)
 
     def save(
@@ -516,6 +658,7 @@ class _Run:
             best_val_loss,
             scaler=self.scaler,
             epoch_record=record,
+            run_identity=self.identity,
         )
 
 
@@ -558,7 +701,15 @@ def _end_epoch(run: _Run, record: _EpochRecord, best_val_loss: float) -> float:
 
     Returns:
         The lowest selection metric after this epoch.
+
+    Raises:
+        TrainingDivergedError: If the epoch ended diverged. Nothing of the epoch is saved, so
+            the latest checkpoint is the last healthy epoch.
     """
+    models = {"generator": run.generator, "discriminator": run.discriminator}
+    problems = divergence(models, record.selection_metric, run.scaler)
+    if problems:
+        raise TrainingDivergedError(f"epoch {record.epoch}: " + "; ".join(problems))
     line = asdict(record)
     improved = record.selection_metric < best_val_loss
     if improved:
@@ -728,14 +879,17 @@ def train(
         val_pairs_dir: Separate validation directory inside the verified run.
         verify_root: Root of the pair run that `verify` checks before any pair is read.
         run_sha256: The run manifest's expected SHA-256, from outside the run.
-        seed: Seeds torch before the models are built and the training loader's shuffling.
-            A resumed run seeds again from it; no random state is saved in checkpoints.
+        seed: Seeds torch before the models are built, and each epoch from the seed plus the
+            epoch's index (see _seed_epoch), so a resumed part draws as an uninterrupted run
+            would. No random state is saved in checkpoints.
 
     Raises:
         TrainingSetupError: If `checkpoint_dir` exists, `resume_path` is not a file, the pair
             options do not fit together, or the resumed checkpoint has already reached
             `epochs`. Nothing is written in these cases.
         PairGenerationError: If `verify` refuses the run. Nothing is written.
+        TrainingDivergedError: If an epoch ends diverged. That epoch is not saved, so the
+            run's latest checkpoint is its last healthy epoch.
     """
     check_outputs(checkpoint_dir, resume_path)
     check_verified_source(
@@ -746,6 +900,7 @@ def train(
         verify_root=verify_root,
         run_sha256=run_sha256,
     )
+    identity = run_identity(pairs_dir, val_pairs_dir, verify_root, run_sha256, seed)
     run_provenance = {**provenance(), "torch": torch.__version__}
     verified_files = None
     if verify_root is not None and run_sha256 is not None:
@@ -814,6 +969,7 @@ def train(
             optimizer_d,
             device,
             scaler=scaler,
+            identity=identity,
         )
         if start_epoch >= epochs:
             raise TrainingSetupError(
@@ -858,10 +1014,11 @@ def train(
     }
     write_atomically(checkpoint_dir / "train_config.json", json.dumps(config, indent=2).encode())
 
-    run = _Run(checkpoint_dir, generator, discriminator, optimizer_g, optimizer_d, scaler)
+    run = _Run(checkpoint_dir, generator, discriminator, optimizer_g, optimizer_d, scaler, identity)
     logger.info("Starting training for %d epochs (from epoch %d)", epochs, start_epoch)
 
     for epoch in range(start_epoch, epochs):
+        _seed_epoch(seed, epoch, loader_generator)
         epoch_start = time.monotonic()
 
         train_losses = train_epoch(
@@ -1054,6 +1211,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     except (TrainingSetupError, PairGenerationError) as e:
         logger.error("Training refused: %s", e)
         return 1
+    except TrainingDivergedError as e:
+        logger.error("Training diverged and stopped: %s", e)
+        return EXIT_DIVERGED
     return 0
 
 
