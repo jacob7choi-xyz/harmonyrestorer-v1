@@ -29,7 +29,7 @@ from app.services.audio_decode import (
     demuxer_for,
 )
 from app.services.engines import input_sample_rate, peak_output_bytes
-from app.services.file_store import FileStore
+from app.services.file_store import FileStore, _checked_job_id
 from app.services.job_store import IPJobCapError, JobCapError, JobStore
 from app.services.jobs import job_manager
 from app.services.transcode import (
@@ -188,9 +188,9 @@ async def _decode_upload(raw: Path, destination: Path, demuxer: str, sample_rate
 
 
 def _validate_job_id(job_id: str) -> None:
-    """Reject anything that isn't a valid UUID (prevents path traversal)."""
+    """Refuse anything but the canonical UUID form the server generates, with 400."""
     try:
-        uuid.UUID(job_id)
+        _checked_job_id(job_id)
     except ValueError as err:
         raise HTTPException(status_code=400, detail="Invalid job ID") from err
 
