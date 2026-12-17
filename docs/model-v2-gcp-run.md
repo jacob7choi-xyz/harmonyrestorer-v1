@@ -4,7 +4,7 @@ This runbook carries out the training run that `docs/model-v2-compute.md` fixes,
 
 > **Note:** As of 2026-12-16 these resources exist and are not created here: the network `hr-train` with subnet `hr-train-us-central1` (10.10.0.0/24) and the firewall rule `hr-train-allow-iap-ssh` (tcp:22 from 35.235.240.0/20 only, target tag `hr-train`); the service account `hr-train-vm`, which holds `roles/storage.objectViewer` on the bucket and no project role; and the bucket `gs://hr-train-3c1f9af0` (us-central1, uniform access, public access prevention enforced). The pair run was uploaded to `gs://hr-train-3c1f9af0/pairs/` on 2026-12-17 UTC: `run.json`, `files.sha256` and four tars whose SHA-256s are in `scripts/vm/pairs_v2_2_tars.sha256`.
 
-> **Note:** None of steps 1 to 10 had been run when this runbook was written. Their `gcloud` commands follow `gcloud` 560.0.0's help text, not a run; a step whose command is refused is fixed here before the next step.
+> **Note:** Steps 1 to 5 were run on 2026-12-17, and steps 3 and 5 are written here as they ran: the first version bundled `origin/main`, which a check clone showed to be empty, and gave the service user the home `/opt/hr`, which `gcloud` on the VM refused. The commands of steps 6 to 10 follow `gcloud` 560.0.0's help text, not a run; a step whose command is refused is fixed here before the next step.
 
 ## How the run works
 
@@ -35,7 +35,7 @@ gcloud storage buckets add-iam-policy-binding "gs://$BUCKET" --project "$PROJECT
   > /dev/null
 ```
 
-Check: `gcloud storage buckets get-iam-policy "gs://$BUCKET" --project "$PROJECT"` lists the binding with its condition. Step 6 tests that a file outside `runs/`, and a second copy of an existing object, are refused.
+Check: `gcloud storage buckets get-iam-policy "gs://$BUCKET" --project "$PROJECT"` lists the binding with its condition. Once the policy holds a conditional binding, every later `add-iam-policy-binding` or `remove-iam-policy-binding` on this bucket needs `--condition` (`--condition=None` for an unconditional one). Step 6 tests that a file outside `runs/`, and a second copy of an existing object, are refused.
 
 Undo: the same command with `remove-iam-policy-binding` and the same member, role and condition.
 
@@ -54,19 +54,19 @@ Undo: `gcloud compute firewall-rules create default-allow-ssh --project "$PROJEC
 
 ## 3. Upload the code as a git bundle at a merged commit
 
-Why: `dataset/train.py` records the git head, and the VM should run exactly the commit that was reviewed. A bundle carries the history; its SHA-256 is checked on the VM before it is cloned.
+Why: `dataset/train.py` records the git head, and the VM should run exactly the commit that was reviewed. A bundle carries the history; its SHA-256 is checked on the VM before it is cloned. The bundle is made from the branch `main`, brought level with `origin/main` (the fetch refuses if the two have diverged): `git clone` reads only branches and tags from a bundle, so a bundle of `origin/main` clones as an empty repository.
 
 ```bash
-git fetch origin
-COMMIT="$(git rev-parse origin/main)"
+git fetch origin main:main
+COMMIT="$(git rev-parse main)"
 mkdir -p data/gcp_upload
-git bundle create "data/gcp_upload/hr-$COMMIT.bundle" origin/main
+git bundle create "data/gcp_upload/hr-$COMMIT.bundle" main
 BUNDLE_SHA256="$(shasum -a 256 "data/gcp_upload/hr-$COMMIT.bundle" | cut -d' ' -f1)"
 gcloud storage cp --no-clobber "data/gcp_upload/hr-$COMMIT.bundle" "gs://$BUCKET/code/" --project "$PROJECT"
 echo "$COMMIT $BUNDLE_SHA256"
 ```
 
-Check: `gcloud storage ls -l "gs://$BUCKET/code/" --project "$PROJECT"` lists the bundle. Keep `COMMIT` and `BUNDLE_SHA256` for step 5.
+Check: `git bundle list-heads "data/gcp_upload/hr-$COMMIT.bundle"` prints `$COMMIT refs/heads/main`, and `gcloud storage ls -l "gs://$BUCKET/code/" --project "$PROJECT"` lists the bundle. Keep `COMMIT` and `BUNDLE_SHA256` for step 5.
 
 ## 4. Create the VM
 
@@ -90,6 +90,8 @@ If the zone has no T4 available, use another zone in us-central1 (on 2026-12-15,
 
 Check: `gcloud compute instances describe "$VM" --project "$PROJECT" --zone "$ZONE" --format "value(status,scheduling.onHostMaintenance,scheduling.automaticRestart,scheduling.maxRunDuration.seconds)"` prints RUNNING, TERMINATE, True and 864000.
 
+The VM gets an external address: setup reaches Ubuntu's repositories, GitHub, PyPI and the PyTorch index, and the network has no Cloud NAT. Inbound traffic is refused except SSH from IAP's range, the network's one ingress rule.
+
 Costs while it exists: the T4 and the machine while running (about $0.73 per hour, see `docs/model-v2-compute.md`), and the 200 GB disk while it exists, running or not (about $0.66 a day).
 
 ## 5. Set the VM up (on the VM)
@@ -97,8 +99,8 @@ Costs while it exists: the T4 and the machine while running (about $0.73 per hou
 Connect through IAP: `gcloud compute ssh "$VM" --project "$PROJECT" --zone "$ZONE" --tunnel-through-iap`. On the VM, with `COMMIT` and `BUNDLE_SHA256` from step 3 and the run's tag and epochs (step 6 uses the drill's):
 
 ```bash
-sudo useradd --system --create-home --home-dir /opt/hr --shell /usr/sbin/nologin hrtrain
-sudo chmod 0750 /opt/hr
+sudo useradd --system --create-home --home-dir /home/hrtrain --shell /usr/sbin/nologin hrtrain
+sudo install -d -o hrtrain -g hrtrain -m 0750 /opt/hr
 sudo runuser -u hrtrain -- bash -c "cd /opt/hr \
   && gcloud storage cp gs://hr-train-3c1f9af0/code/hr-$COMMIT.bundle . \
   && echo '$BUNDLE_SHA256  hr-$COMMIT.bundle' | sha256sum -c - \
@@ -107,6 +109,8 @@ sudo runuser -u hrtrain -- bash -c "cd /opt/hr \
   && git -C repo checkout --quiet --detach $COMMIT"
 sudo bash /opt/hr/repo/scripts/vm/setup.sh project-71485526-287c-41c7-bbc hr-train-3c1f9af0 drill 2
 ```
+
+The service user's home is under `/home` because `gcloud` on this image is the `google-cloud-cli` snap, and snap refuses to run for a user whose home is elsewhere ("home directories outside of /home needs configuration"). `/opt/hr` holds the repository and uv.
 
 `setup.sh` installs packages, uv, the locked environment and the CUDA torch build, checks the GPU from torch, fetches and checks the pairs, and installs the units without starting them. It stops at the first failed step.
 
