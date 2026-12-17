@@ -1,0 +1,7 @@
+[Unit]
+Description=Power the VM off when the model v2 run has stalled
+
+[Service]
+Type=oneshot
+EnvironmentFile=/etc/hr-train.env
+ExecStart=/opt/hr/repo/scripts/vm/watchdog.sh
