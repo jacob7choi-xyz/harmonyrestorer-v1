@@ -1,0 +1,19 @@
+[Unit]
+Description=Model v2 training run, part by part (dataset/run_parts.py)
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+User=hrtrain
+WorkingDirectory=/opt/hr/repo
+EnvironmentFile=/etc/hr-train.env
+# The environment's own interpreter: uv run would sync the lock's CPU torch back in
+ExecStart=/opt/hr/repo/.venv/bin/python -m dataset.run_parts --runs-root data/training_runs --tag ${TAG} --epochs ${EPOCHS}
+ExecStopPost=+/opt/hr/repo/scripts/vm/after_run.sh
+Restart=no
+KillMode=control-group
+TimeoutStopSec=60
+
+[Install]
+WantedBy=multi-user.target
