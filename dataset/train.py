@@ -23,6 +23,9 @@ An epoch that ends with non-finite weights, a non-finite selection metric or a c
 gradient scale is not saved: the run stops with exit code 3 (EXIT_DIVERGED), and its latest
 checkpoint is its last healthy epoch. A checkpoint with non-finite weights is not resumed.
 
+Every checkpoint records the run it belongs to (see run_identity): the verified run's SHA-256,
+the training and validation sides and the seed. A resume whose run differs is refused.
+
 Usage:
     python -m dataset.train --pairs data/pairs/ --checkpoint-dir data/training_runs/a --epochs 100
     python -m dataset.train --pairs data/pairs/ --checkpoint-dir data/training_runs/b \
@@ -122,6 +125,73 @@ def divergence(
     if scaler is not None and scaler.get_scale() < _MIN_GRAD_SCALE:
         problems.append(f"the gradient scale fell to {scaler.get_scale()}")
     return problems
+
+
+def run_identity(
+    pairs_dir: Path,
+    val_pairs_dir: Path | None,
+    verify_root: Path | None,
+    run_sha256: str | None,
+    seed: int | None,
+) -> dict[str, object]:
+    """What every checkpoint records about the run it belongs to.
+
+    Sides inside a verified run are recorded relative to its root, so a checkpoint made on one
+    machine matches the same run on another; other pair directories are recorded resolved.
+
+    Args:
+        pairs_dir: The training pairs.
+        val_pairs_dir: The separate validation pairs, if any.
+        verify_root: The verified run's root, if the pairs come from one.
+        run_sha256: The verified run's manifest SHA-256, if any.
+        seed: The run's seed, if any.
+
+    Returns:
+        The run's SHA-256, training and validation sides, and seed.
+    """
+
+    def side(path: Path | None) -> str | None:
+        if path is None:
+            return None
+        if verify_root is None:
+            return str(path.resolve())
+        return path.resolve().relative_to(verify_root.resolve()).as_posix()
+
+    return {
+        "run_sha256": run_sha256,
+        "pairs": side(pairs_dir),
+        "val_pairs": side(val_pairs_dir),
+        "seed": seed,
+    }
+
+
+def check_run_identity(path: Path, recorded: object, expected: dict[str, object]) -> None:
+    """Refuse to resume a checkpoint that belongs to another run.
+
+    A checkpoint that names no run was made before identities were recorded. It is refused for
+    a verified run, where a mix-up of arms is what this guards against, and resumed with a
+    warning otherwise, so older unverified runs can still be continued.
+
+    Args:
+        path: The checkpoint being resumed.
+        recorded: Its stored run identity, or None if it has none.
+        expected: The identity of the run resuming it (see run_identity).
+
+    Raises:
+        TrainingSetupError: If the identities differ, or a verified run is given a checkpoint
+            that names no run.
+    """
+    if not isinstance(recorded, dict):
+        message = f"{path} names no run, so it cannot be shown to belong to this one"
+        if expected["run_sha256"] is not None:
+            raise TrainingSetupError(message)
+        logger.warning("%s; resumed because these pairs are not from a verified run", message)
+        return
+    differing = sorted(key for key in expected if recorded.get(key) != expected[key])
+    if differing:
+        raise TrainingSetupError(
+            f"{path} belongs to another run; these differ from this run's: {', '.join(differing)}"
+        )
 
 
 def check_outputs(checkpoint_dir: Path, resume_path: Path | None) -> None:
@@ -462,6 +532,7 @@ def _save_checkpoint(
     best_val_loss: float,
     scaler: torch.amp.GradScaler | None = None,
     epoch_record: dict[str, object] | None = None,
+    run_identity: dict[str, object] | None = None,
 ) -> None:
     """Save a training checkpoint atomically: temp file, flush, fsync, then replace."""
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -478,6 +549,8 @@ def _save_checkpoint(
         data["scaler_state_dict"] = scaler.state_dict()
     if epoch_record is not None:
         data["epoch_record"] = epoch_record
+    if run_identity is not None:
+        data["run_identity"] = run_identity
     tmp_fd, tmp_path = tempfile.mkstemp(prefix=f".{path.stem}.", suffix=".pt.tmp", dir=path.parent)
     try:
         # fsync before the replace, as the atomic-write rule asks. On macOS fsync hands the data
@@ -502,6 +575,7 @@ def _load_checkpoint(
     optimizer_d: torch.optim.Optimizer,
     device: torch.device,
     scaler: torch.amp.GradScaler | None = None,
+    identity: dict[str, object] | None = None,
 ) -> tuple[int, float]:
     """Load training checkpoint.
 
@@ -510,7 +584,8 @@ def _load_checkpoint(
 
     Raises:
         ValueError: If the checkpoint lacks a key it needs.
-        TrainingSetupError: If its weights are not all finite, so a diverged run is not resumed.
+        TrainingSetupError: If its weights are not all finite, so a diverged run is not resumed,
+            or it belongs to another run than `identity` (see check_run_identity).
     """
     checkpoint = torch.load(path, map_location=device, weights_only=True)
     try:
@@ -525,6 +600,8 @@ def _load_checkpoint(
     non_finite = divergence({"generator": generator, "discriminator": discriminator}, 0.0, None)
     if non_finite:
         raise TrainingSetupError(f"{path} is not resumed: " + "; ".join(non_finite))
+    if identity is not None:
+        check_run_identity(path, checkpoint.get("run_identity"), identity)
     if checkpoint.get("selection_metric") != SELECTION_METRIC:
         logger.warning(
             "%s does not record %s as its selection metric, so its best loss %.4f is not "
@@ -550,6 +627,7 @@ class _Run:
     optimizer_g: torch.optim.Optimizer
     optimizer_d: torch.optim.Optimizer
     scaler: torch.amp.GradScaler | None
+    identity: dict[str, object] | None = None
     history: list[dict[str, object]] = field(default_factory=list)
 
     def save(
@@ -566,6 +644,7 @@ class _Run:
             best_val_loss,
             scaler=self.scaler,
             epoch_record=record,
+            run_identity=self.identity,
         )
 
 
@@ -806,6 +885,7 @@ def train(
         verify_root=verify_root,
         run_sha256=run_sha256,
     )
+    identity = run_identity(pairs_dir, val_pairs_dir, verify_root, run_sha256, seed)
     run_provenance = {**provenance(), "torch": torch.__version__}
     verified_files = None
     if verify_root is not None and run_sha256 is not None:
@@ -874,6 +954,7 @@ def train(
             optimizer_d,
             device,
             scaler=scaler,
+            identity=identity,
         )
         if start_epoch >= epochs:
             raise TrainingSetupError(
@@ -918,7 +999,7 @@ def train(
     }
     write_atomically(checkpoint_dir / "train_config.json", json.dumps(config, indent=2).encode())
 
-    run = _Run(checkpoint_dir, generator, discriminator, optimizer_g, optimizer_d, scaler)
+    run = _Run(checkpoint_dir, generator, discriminator, optimizer_g, optimizer_d, scaler, identity)
     logger.info("Starting training for %d epochs (from epoch %d)", epochs, start_epoch)
 
     for epoch in range(start_epoch, epochs):

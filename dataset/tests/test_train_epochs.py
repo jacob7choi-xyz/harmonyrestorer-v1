@@ -595,3 +595,125 @@ class TestDivergedEpochIsNotSaved:
         train_module._end_epoch(run, _record(4), float("inf"))
 
         assert (run.checkpoint_dir / "epoch_0004.pt").exists()
+
+
+def _verified_run(root: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Path, Path, Path]:
+    """Two arms' training sides and one validation side in a run root that verify accepts."""
+    monkeypatch.setattr(train_module, "verify", lambda *_a, **_k: 1)
+    synthetic = _pairs(root / "synthetic" / "training")
+    mixed = _pairs(root / "mixed" / "training")
+    return synthetic, mixed, _pairs(root / "mixed" / "validation")
+
+
+class TestRunIdentity:
+    """Every checkpoint names the run it belongs to, and a resume must match it."""
+
+    def test_a_verified_run_records_its_sides_relative_to_the_run_root(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Paths inside the verified run are relative, so the record holds on another machine."""
+        root = tmp_path / "pairs_v2"
+        synthetic, _mixed, validation = _verified_run(root, monkeypatch)
+        _script(monkeypatch, [_losses(9.0)])
+
+        train(
+            synthetic,
+            tmp_path / "run",
+            epochs=1,
+            batch_size=1,
+            val_pairs_dir=validation,
+            verify_root=root,
+            run_sha256="a" * 64,
+            seed=7,
+        )
+
+        assert _load(tmp_path / "run" / "epoch_0001.pt")["run_identity"] == {
+            "run_sha256": "a" * 64,
+            "pairs": "synthetic/training",
+            "val_pairs": "mixed/validation",
+            "seed": 7,
+        }
+
+    def test_a_resume_into_the_other_arm_is_refused_before_anything_is_made(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A synthetic checkpoint given to a mixed run is not trained on."""
+        root = tmp_path / "pairs_v2"
+        synthetic, mixed, validation = _verified_run(root, monkeypatch)
+        _script(monkeypatch, [_losses(9.0), _losses(9.0)])
+        sides = {"val_pairs_dir": validation, "verify_root": root, "run_sha256": "a" * 64}
+        train(synthetic, tmp_path / "syn", epochs=1, batch_size=1, seed=7, **sides)
+
+        with pytest.raises(train_module.TrainingSetupError, match="pairs"):
+            train(
+                mixed,
+                tmp_path / "mix_r1",
+                epochs=2,
+                batch_size=1,
+                seed=7,
+                resume_path=tmp_path / "syn" / "epoch_0001.pt",
+                **sides,
+            )
+
+        assert not (tmp_path / "mix_r1").exists()
+
+    def test_a_resume_with_another_seed_is_refused(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The seed is part of the run, so a part with another seed would be another run."""
+        pairs = _pairs(tmp_path / "pairs")
+        _script(monkeypatch, [_losses(9.0), _losses(9.0)])
+        train(pairs, tmp_path / "run", epochs=1, batch_size=1, seed=7)
+
+        with pytest.raises(train_module.TrainingSetupError, match="seed"):
+            train(
+                pairs,
+                tmp_path / "run_r1",
+                epochs=2,
+                batch_size=1,
+                seed=8,
+                resume_path=tmp_path / "run" / "epoch_0001.pt",
+            )
+
+        assert not (tmp_path / "run_r1").exists()
+
+    def test_a_verified_run_refuses_a_checkpoint_that_names_no_run(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A checkpoint from before run identities cannot be shown to match, so it is refused."""
+        root = tmp_path / "pairs_v2"
+        synthetic, _mixed, validation = _verified_run(root, monkeypatch)
+        _script(monkeypatch, [_losses(9.0), _losses(9.0)])
+        sides = {"val_pairs_dir": validation, "verify_root": root, "run_sha256": "a" * 64}
+        train(synthetic, tmp_path / "run", epochs=1, batch_size=1, **sides)
+        old = _load(tmp_path / "run" / "epoch_0001.pt")
+        old.pop("run_identity", None)
+        torch.save(old, tmp_path / "old.pt")
+
+        with pytest.raises(train_module.TrainingSetupError, match="names no run"):
+            train(
+                synthetic,
+                tmp_path / "run_r1",
+                epochs=2,
+                batch_size=1,
+                resume_path=tmp_path / "old.pt",
+                **sides,
+            )
+
+        assert not (tmp_path / "run_r1").exists()
+
+    def test_an_unverified_run_resumes_an_older_checkpoint_with_a_warning(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """Runs on unverified pairs keep resuming checkpoints made before identities existed."""
+        pairs = _pairs(tmp_path / "pairs")
+        _script(monkeypatch, [_losses(9.0), _losses(9.0)])
+        train(pairs, tmp_path / "run", epochs=1, batch_size=1)
+        old = _load(tmp_path / "run" / "epoch_0001.pt")
+        old.pop("run_identity", None)
+        torch.save(old, tmp_path / "old.pt")
+
+        train(pairs, tmp_path / "run_r1", epochs=2, batch_size=1, resume_path=tmp_path / "old.pt")
+
+        assert (tmp_path / "run_r1" / "epoch_0002.pt").exists()
+        assert "names no run" in caplog.text
