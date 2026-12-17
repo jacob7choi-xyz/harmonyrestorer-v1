@@ -55,7 +55,7 @@ def test_rate_limit_none_client_returns_503() -> None:
     assert r.headers.get("access-control-allow-origin") == origin
 
 
-def test_rate_limit_different_ips_have_independent_buckets(mock_denoiser, monkeypatch):
+def test_rate_limit_different_ips_have_independent_buckets(mock_denoiser, monkeypatch) -> None:
     """Two different client IPs have fully independent rate-limit buckets.
 
     Proves that rate limiting is keyed on the real client IP, not on a shared
@@ -477,7 +477,7 @@ def test_unhandled_exception_returns_generic_error() -> None:
 # --- Magic byte validation ---
 
 
-def test_upload_rejects_mismatched_magic_bytes(client):
+def test_upload_rejects_mismatched_magic_bytes(client) -> None:
     """A PDF disguised as .wav should be rejected."""
     pdf_bytes = b"%PDF-1.4" + b"\x00" * 40
     r = client.post(
@@ -488,7 +488,7 @@ def test_upload_rejects_mismatched_magic_bytes(client):
     assert "does not match" in r.json()["detail"]
 
 
-def test_upload_rejects_empty_file(client):
+def test_upload_rejects_empty_file(client) -> None:
     """Empty files should be rejected (no magic bytes to validate)."""
     r = client.post(
         "/api/v1/denoise",
@@ -497,7 +497,7 @@ def test_upload_rejects_empty_file(client):
     assert r.status_code == 400
 
 
-def test_path_traversal_filename_uses_uuid(client, mock_denoiser):
+def test_path_traversal_filename_uses_uuid(client, mock_denoiser) -> None:
     """Path traversal in filename is neutralized by UUID-based storage."""
     r = client.post(
         "/api/v1/denoise",

@@ -28,7 +28,7 @@ def matching_checkpoint(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path
     return checkpoint
 
 
-def test_root_returns_platform_info(client):
+def test_root_returns_platform_info(client) -> None:
     r = client.get("/")
     assert r.status_code == 200
 
@@ -51,7 +51,7 @@ def test_health_reports_real_checks(matching_checkpoint: Path, client: TestClien
     assert isinstance(data["checks"]["disk_space"]["free_mb"], int)
 
 
-def test_health_includes_job_counts(client):
+def test_health_includes_job_counts(client) -> None:
     r = client.get("/health")
     data = r.json()
     assert "jobs" in data
