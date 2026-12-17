@@ -46,7 +46,7 @@ checkpoints/
 !checkpoints/final.pt
 weights/
 
-# External tools (not needed — we use audio-separator pip package)
+# External tools (not needed: UVR comes from the audio-separator pip package)
 external_tools/
 
 # Misc

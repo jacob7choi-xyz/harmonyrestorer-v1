@@ -246,7 +246,7 @@ The low-pass filter delays the degraded input by about one sample, and reconstru
 
 #### Post-hoc analyses
 
-These were fixed in [docs/benchmark-posthoc-analyses.md](docs/benchmark-posthoc-analyses.md), merged before the report ran (PR #33 merged at 00:35:18 UTC on 2026-11-24; the report's files were written about 33 seconds later), and are secondary to the results above.
+These were fixed in [docs/benchmark-posthoc-analyses.md](docs/benchmark-posthoc-analyses.md), merged before the report ran (merged at 00:35:18 UTC on 2026-11-24; the report's files were written about 33 seconds later), and are secondary to the results above.
 
 - **One paired difference per performer, with a t-interval over performers:**
 

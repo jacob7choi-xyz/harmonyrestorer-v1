@@ -53,7 +53,7 @@ Research papers relevant to HarmonyRestorer's audio restoration approach, organi
     GAN-based model mapping noisy/reverberant audio to clean studio-like quality. Architecture and loss design widely reused in music enhancement.
 
 13. **Zhao**: "Robust Speech Enhancement in Noisy and Reverberant Environments Using Deep Neural Networks" (2020)
-    Comprehensive study of DNN robustness to noise and reverberation. Good template for evaluating robust music models.
+    Comprehensive study of DNN robustness to noise and reverberation. Good template for evaluating how music models hold up under noise and reverberation.
 
 14. **Madhav et al.**: "Speech Denoising without Clean Training Data: a Noise2Noise Approach"
     Learns denoising from noisy-noisy pairs only. Relevant if clean stems are unavailable for training data.

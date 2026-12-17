@@ -780,7 +780,7 @@ Undo: `"$AWS" iam delete-role-policy --role-name "$EXEC_ROLE" --policy-name uplo
 
 ### 13.3 Turning the routes on
 
-Needs the code from #77 and #78 deployed first (step 11's deploy job, approved in GitHub). `update-function-configuration --environment` replaces every variable, so the current set is read and the two new ones added to it. The hosted limit is not changed here.
+Needs the upload grant service and its routes deployed first (step 11's deploy job, approved in GitHub). `update-function-configuration --environment` replaces every variable, so the current set is read and the two new ones added to it. The hosted limit is not changed here.
 
 ```bash
 "$AWS" lambda get-function-configuration --function-name "$FUNCTION" --query Environment > "$WORK/env-now.json"
