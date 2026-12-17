@@ -528,6 +528,23 @@ def test_status_invalid_uuid(client) -> None:
     assert r.json()["detail"] == "Invalid job ID"
 
 
+@pytest.mark.parametrize("route", ["status", "download"])
+@pytest.mark.parametrize(
+    "job_id",
+    [
+        "{00000000-0000-0000-0000-000000000000}",
+        "urn:uuid:00000000-0000-0000-0000-000000000000",
+        "0000000A-0000-0000-0000-000000000000",
+        "00000000000000000000000000000000",
+    ],
+)
+def test_non_canonical_job_ids_are_refused(client, route: str, job_id: str) -> None:
+    """Only the form the server generates is a job ID, as on the upload routes."""
+    r = client.get(f"/api/v1/{route}/{job_id}")
+    assert r.status_code == 400
+    assert r.json()["detail"] == "Invalid job ID"
+
+
 def test_status_nonexistent_job(client) -> None:
     r = client.get("/api/v1/status/00000000-0000-0000-0000-000000000000")
     assert r.status_code == 404
