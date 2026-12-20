@@ -101,7 +101,7 @@ Neither model is effective for real historical recordings. The synthetic noise p
 
 **Positive:**
 - Overlap-add chunking handles any audio length without quality loss at boundaries
-- Resume support makes batch processing robust to interruptions (critical for 146k-file runs)
+- Resume support lets an interrupted batch continue where it stopped (critical for 146k-file runs)
 - Direct SDR formula avoids mir_eval's expensive permutation solver
 - Atomic writes prevent data corruption on crash
 - Same evaluation pipeline works for both OpGAN and UVR, ensuring fair comparison
