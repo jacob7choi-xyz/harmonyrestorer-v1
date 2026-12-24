@@ -4,7 +4,7 @@ This runbook carries out the training run that `docs/model-v2-compute.md` fixes,
 
 > **Note:** As of 2026-12-16 these resources exist and are not created here: the network `hr-train` with subnet `hr-train-us-central1` (10.10.0.0/24) and the firewall rule `hr-train-allow-iap-ssh` (tcp:22 from 35.235.240.0/20 only, target tag `hr-train`); the service account `hr-train-vm`, which holds `roles/storage.objectViewer` on the bucket and no project role; and the bucket `gs://hr-train-3c1f9af0` (us-central1, uniform access, public access prevention enforced). The pair run was uploaded to `gs://hr-train-3c1f9af0/pairs/` on 2026-12-17 UTC: `run.json`, `files.sha256` and four tars whose SHA-256s are in `scripts/vm/pairs_v2_2_tars.sha256`.
 
-> **Note:** Steps 1 to 7 were run on 2026-12-17, and steps 3 and 5 are written here as they ran: the first version bundled `origin/main`, which a check clone showed to be empty, and gave the service user the home `/opt/hr`, which `gcloud` on the VM refused. Steps 6 and 7 ran as written, and what they showed is recorded under each. Step 8's two commands ran from the operator's machine during the real run. The commands of steps 9 and 10 follow `gcloud` 560.0.0's help text, not a run; a step whose command is refused is fixed here before the next step.
+> **Note:** Steps 1 to 7 were run on 2026-12-17, and steps 3 and 5 are written here as they ran: the first version bundled `origin/main`, which a check clone showed to be empty, and gave the service user the home `/opt/hr`, which `gcloud` on the VM refused. Steps 6 and 7 ran as written, and what they showed is recorded under each. Step 8's two commands ran from the operator's machine during the real run. Step 10.1 ran on 2026-12-23 and is written here as it ran. The commands of step 9 and of steps 10.2 and 10.3 follow `gcloud` 560.0.0's help text, not a run; a step whose command is refused is fixed here before the next step.
 
 ## How the run works
 
@@ -157,6 +157,8 @@ A stop by the watchdog, the 10-day limit or a host maintenance event the VM was 
 
 ## 10. When the run is done
 
-1. Copy the run to the operator's machine: `gcloud storage cp -r "gs://$BUCKET/runs/v2_synthetic_2*" "gs://$BUCKET/runs/v2_mixed_2*" data/training_runs/ --project "$PROJECT"`, then compare each file's CRC32C with `gcloud storage hash` against `gcloud storage ls -L`.
+1. Copy the run to the operator's machine: `gcloud storage cp -r --no-clobber "gs://$BUCKET/runs/v2_synthetic_2" "gs://$BUCKET/runs/v2_mixed_2" "gs://$BUCKET/runs/v2_synthetic_2.log" "gs://$BUCKET/runs/v2_mixed_2.log" "gs://$BUCKET/runs/runner_2.done" data/training_runs/ --project "$PROJECT"`. Then list the same objects with `gcloud storage objects list "gs://$BUCKET/runs/v2_synthetic_2/**" "gs://$BUCKET/runs/v2_mixed_2/**" "gs://$BUCKET/runs/v2_synthetic_2.log" "gs://$BUCKET/runs/v2_mixed_2.log" "gs://$BUCKET/runs/runner_2.done" --format=json --project "$PROJECT"` and compare each object's `size` and base64 `md5_hash` with the size and MD5 of its local copy.
+
+   > **Note:** On 2026-12-23 this copied 211 objects, 3,682,551,871 bytes, and every object matched its local copy by size and MD5. The same comparison, run on a copy of one file with one byte appended, reported a mismatch. MD5 is compared rather than CRC32C because Python's standard library computes MD5 and has no CRC32C.
 2. Delete the VM and its disk (needs approval): `gcloud compute instances update "$VM" --project "$PROJECT" --zone "$ZONE" --no-deletion-protection`, then `gcloud compute instances delete "$VM" --project "$PROJECT" --zone "$ZONE"`.
 3. Deleting the bucket, the service account, the firewall rule, the subnet and the network is a separate decision.
