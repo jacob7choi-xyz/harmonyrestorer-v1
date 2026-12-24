@@ -233,7 +233,7 @@ def new_run_layout(runs_root: Path, now: datetime) -> RunLayout:
     return RunLayout(root.resolve())
 
 
-def _uvr_dir(argument: Path | None) -> Path | None:
+def resolve_uvr_dir(argument: Path | None) -> Path | None:
     """The UVR model directory from the argument or the environment, if it is a directory."""
     value = os.environ.get(UVR_ENV)
     chosen = argument if argument is not None else (Path(value) if value else None)
@@ -242,7 +242,7 @@ def _uvr_dir(argument: Path | None) -> Path | None:
     return chosen
 
 
-def _record_failure(layout: RunLayout, error: Exception) -> None:
+def record_failure(layout: RunLayout, error: Exception) -> None:
     """Write `run_invalid.json` for a failure the protocol gives no code, naming its type."""
     payload = {
         "stratum": None,
@@ -321,7 +321,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--adjudications", type=Path, default=ADJUDICATIONS_PATH)
     args = parser.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
-    uvr_dir = _uvr_dir(args.uvr_model_dir)
+    uvr_dir = resolve_uvr_dir(args.uvr_model_dir)
     if uvr_dir is None:
         logger.error("No UVR model directory: pass --uvr-model-dir or set %s", UVR_ENV)
         return EXIT_REFUSED
@@ -360,13 +360,13 @@ def _run_in(protocol: Protocol, layout: RunLayout, adjudications: Path) -> int:
         archive_retries_invalid(protocol, layout, error)
         return EXIT_INVALID
     except REPORTED_FAILURES as error:
-        _record_failure(layout, error)
+        record_failure(layout, error)
         return EXIT_INVALID
     try:
         inputs = build_inputs(protocol, layout, chamber, adjudications, STAGING_DIR)
         return _report(run_walk(protocol, layout, inputs))
     except REPORTED_FAILURES as error:
-        _record_failure(layout, error)
+        record_failure(layout, error)
         return EXIT_INVALID
 
 
