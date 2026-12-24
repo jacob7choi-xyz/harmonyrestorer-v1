@@ -119,7 +119,7 @@ ADVISORY_VERSION_MAPPED_PACKAGES="torch"
 # divide exception; a crafted TIFF can carry that value. The advisory covers <= 13.0.0
 # and names no fixed release, and 13.0.0 was the newest release on PyPI when this was
 # written, so there is nothing to upgrade to. pillow is not a direct dependency: it
-# arrives through audio-separator, onnx2torch-py313 and torchvision.
+# comes in through one chain, audio-separator to onnx2torch-py313 to torchvision to pillow.
 #
 # Waived on reachability: the flaw needs a caller of ImageMath. When this was written no
 # tracked Python file named ImageMath, and no installed package outside Pillow's own PIL
@@ -162,22 +162,47 @@ imagemath_search_outcome() {
   esac
 }
 
-# The reachability tripwire. Its test file is excluded because it has to name ImageMath
-# to plant references. A site-packages directory that is not there fails, since a search
-# of nothing would otherwise read as finding nothing.
-assert_imagemath_unreferenced() {
-  local site_packages="$1" status=0
-  git grep -q 'ImageMath' -- '*.py' ':!scripts/tests/test_gate_advisory_waiver.py' \
-    || status=$?
-  imagemath_search_outcome "$status" "tracked source" || return 1
+# Searches one install directory, leaving out only Pillow's own top-level PIL package. A
+# directory named PIL anywhere else is searched. A directory that is not there fails,
+# since a search of nothing would otherwise read as finding nothing. The glob does not
+# list dot-entries, which hold no importable package.
+assert_install_dir_unreferenced() {
+  local site_packages="$1" status=0 entry count=0
+  local entries=()
   if [ ! -d "$site_packages" ]; then
     printf '%s %s does not exist and could not be searched, so the basis for %s is unchecked.\n' \
       "site-packages" "$site_packages" "$WAIVED_PILLOW_ADVISORY"
     return 1
   fi
-  status=0
-  grep -rq --include='*.py' --exclude-dir=PIL 'ImageMath' "$site_packages" || status=$?
+  for entry in "$site_packages"/*; do
+    [ "$entry" = "$site_packages/PIL" ] && continue
+    entries+=("$entry")
+    count=$((count + 1))
+  done
+  # With no operand, grep -r would search the current directory instead, so a directory
+  # holding only PIL is reported as having no reference rather than passed to grep.
+  if [ "$count" -eq 0 ]; then
+    return 0
+  fi
+  grep -rq --include='*.py' 'ImageMath' -- "${entries[@]}" || status=$?
   imagemath_search_outcome "$status" "an installed package outside PIL" || return 1
+}
+
+# The reachability tripwire, over tracked source and every install directory given. Its
+# test file is excluded because it has to name ImageMath to plant references.
+assert_imagemath_unreferenced() {
+  local status=0 site_packages
+  if [ "$#" -eq 0 ]; then
+    printf 'no install directory was given, so the basis for %s is unchecked.\n' \
+      "$WAIVED_PILLOW_ADVISORY"
+    return 1
+  fi
+  git grep -q 'ImageMath' -- '*.py' ':!scripts/tests/test_gate_advisory_waiver.py' \
+    || status=$?
+  imagemath_search_outcome "$status" "tracked source" || return 1
+  for site_packages in "$@"; do
+    assert_install_dir_unreferenced "$site_packages" || return 1
+  done
 }
 # End of advisory waivers.
 
@@ -188,7 +213,7 @@ AUDIT_JSON="$(mktemp)"
 trap 'rm -f "$AUDIT_REQ" "$AUDIT_JSON"' EXIT
 
 audit_dependencies() {
-  local req="$AUDIT_REQ" skipped normalise site_packages
+  local req="$AUDIT_REQ" skipped normalise purelib platlib
   # Only torch is mapped from its runtime identity to its advisory identity.
   normalise="s/^(${ADVISORY_VERSION_MAPPED_PACKAGES})==([^+]+)\\+[A-Za-z0-9._]+\$/\\1==\\2/"
 
@@ -198,13 +223,16 @@ audit_dependencies() {
   uv pip freeze | grep -vE '^(-e |harmonyrestorer([=<>@ ]|$))' | sed -E "$normalise" >"$req" \
     || return 1
 
-  # In a uv virtual environment purelib and platlib are one directory, which holds PIL.
-  site_packages="$("${UV_RUN[@]}" python -c \
+  # Both install directories are searched. They are one directory in the environments
+  # checked so far, but nothing guarantees that on every platform.
+  purelib="$("${UV_RUN[@]}" python -c \
     'import sysconfig; print(sysconfig.get_paths()["purelib"])')" || return 1
+  platlib="$("${UV_RUN[@]}" python -c \
+    'import sysconfig; print(sysconfig.get_paths()["platlib"])')" || return 1
   assert_waived_version \
     "$WAIVED_PILLOW_ADVISORY" "$WAIVED_PILLOW_PACKAGE" "$WAIVED_PILLOW_VERSION" "$req" \
     || return 1
-  assert_imagemath_unreferenced "$site_packages" || return 1
+  assert_imagemath_unreferenced "$purelib" "$platlib" || return 1
 
   # --disable-pip alongside --no-deps is what actually prevents resolution. --no-deps
   # by itself still let the pip-backed collector expand the dependency closure, which is

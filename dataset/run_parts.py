@@ -3,8 +3,8 @@
 docs/model-v2-compute.md fixes the settings, and its amendment of 2026-12-16 how a run
 continues after the VM restarts: every start is a new part, resumed from the newest
 checkpoint into the next directory (v2_<arm>_<tag>, then _r1, _r2). This module decides the
-next part from the part directories alone, so a VM that restarts mid-epoch continues where its
-last checkpoint left off, and it runs dataset/train.py for each part.
+next part from the part directories alone, so a VM that restarts mid-epoch continues from its
+newest checkpoint, and it runs dataset/train.py for each part.
 
 A part that ends in any other way than finishing its epochs stops the run: train.py's
 divergence exit, a refusal, a crash or a kill by signal. Restarting those would repeat the
