@@ -48,7 +48,9 @@ __all__ = [
     "Series",
     "SystemValues",
     "bootstrap_means",
+    "cluster_bootstrap_means",
     "median",
+    "percentile_interval",
     "summarise",
 ]
 
@@ -196,25 +198,25 @@ def _selected_recordings(
     return np.concatenate([columns[cluster] for cluster in draw])
 
 
-def bootstrap_means(
-    estimands: Values, members: Sequence[Sequence[int]], protocol: Protocol
+def cluster_bootstrap_means(
+    estimands: Values, members: Sequence[Sequence[int]], *, seed: int, iterations: int
 ) -> Values:
-    """Each estimand's mean under every bootstrap draw, shaped (estimands, iterations).
+    """Each estimand's mean under every cluster draw, shaped (estimands, iterations).
 
     Args:
         estimands: One row per estimand, one column per recording, in run order.
         members: The recording columns of each cluster, clusters in run order.
-        protocol: The loaded protocol.
+        seed: The seed of the `PCG64` generator that draws the clusters.
+        iterations: The number of draws.
 
     Returns:
         The iteration means, one row per estimand.
     """
-    config = protocol.aggregation.bootstrap
     clusters = len(members)
     columns = [np.asarray(column, dtype=np.intp) for column in members]
-    generator = np.random.Generator(np.random.PCG64(config.seed))
-    means = np.empty((estimands.shape[0], config.iterations))
-    for iteration in range(config.iterations):
+    generator = np.random.Generator(np.random.PCG64(seed))
+    means = np.empty((estimands.shape[0], iterations))
+    for iteration in range(iterations):
         draw = generator.integers(0, clusters, size=clusters)
         selected = _selected_recordings(columns, draw)
         # One `mean` call per estimand, the literal form. Reducing the stacked matrix along
@@ -226,8 +228,18 @@ def bootstrap_means(
     return means
 
 
-def _interval(means: Values, confidence: float) -> Interval:
-    """The linear-interpolation percentile bounds at the protocol's confidence."""
+def bootstrap_means(
+    estimands: Values, members: Sequence[Sequence[int]], protocol: Protocol
+) -> Values:
+    """`cluster_bootstrap_means` with the protocol's seed and iteration count."""
+    config = protocol.aggregation.bootstrap
+    return cluster_bootstrap_means(
+        estimands, members, seed=config.seed, iterations=config.iterations
+    )
+
+
+def percentile_interval(means: Values, confidence: float) -> Interval:
+    """The linear-interpolation percentile bounds of the iteration means at `confidence`."""
     # Decimal arithmetic on the written confidence: in binary floating point,
     # 100 * (1 - 0.95) / 2 is 2.500000000000002, not the 2.5 the protocol names.
     tail = (Decimal(1) - Decimal(repr(confidence))) * 50
@@ -306,7 +318,11 @@ class _Draws:
         """The mean, the median and the interval of one estimand."""
         row = self.index[(series, metric, role)]
         values = self.estimands[row]
-        return float(values.mean()), median(values), _interval(self.means[row], self.confidence)
+        return (
+            float(values.mean()),
+            median(values),
+            percentile_interval(self.means[row], self.confidence),
+        )
 
 
 def _metric_summary(draws: _Draws, series: Series, metric: str, effect: str) -> MetricSummary:
