@@ -2,15 +2,20 @@
 
 from __future__ import annotations
 
+import hashlib
 from dataclasses import replace
 from pathlib import Path
 
 import numpy as np
 import pytest
+import soundfile as sf
 
 from benchmark.degradation import apply_degradation, draw_params
 from benchmark.measurements import real_noise_gap as gap
+from benchmark.measurements.real_noise_split import DiscSplit
 from benchmark.protocol import Protocol, load_protocol
+from benchmark.runner import CanonicalFile
+from benchmark.systems_pipeline import Admission, Partition
 
 
 @pytest.fixture(scope="module")
@@ -102,6 +107,101 @@ class TestRecordingInterval:
         low, high = gap.recording_interval(values, protocol)
         assert low < float(np.mean(values)) < high
         assert gap.gate(values, protocol).interval_db == (low, high)
+
+
+def _aalto_dir(root: Path, discs: dict[str, int]) -> Path:
+    """An Aalto layout: an info.csv row and a segment folder per disc, `count` stereo segments
+    each at 44.1 kHz, each segment a step whose height grows with its disc order and segment number."""
+    aalto = root / "aalto"
+    rows = ["recording"]
+    for order, (disc, count) in enumerate(sorted(discs.items()), start=1):
+        name = f"78_title-{order}_artist_gbia{disc}a"
+        rows.append(name)
+        folder = aalto / "segments" / name
+        folder.mkdir(parents=True)
+        for segment in range(1, count + 1):
+            value = order + segment / 10
+            samples = np.full((4410, 2), value / 100, dtype=np.float64)
+            samples[:2205] *= 1.5
+            sf.write(str(folder / f"segment-0{segment}.wav"), samples, 44100, subtype="FLOAT")
+    (aalto / "info.csv").write_text("\n".join(rows) + "\n", encoding="utf-8")
+    return aalto
+
+
+class TestDiscPieces:
+    """The noise pieces of a given set of discs."""
+
+    def test_only_the_given_discs_are_read_grouped_and_in_order(self, tmp_path: Path) -> None:
+        aalto = _aalto_dir(tmp_path, {"0000001": 2, "0000002": 1, "0000003": 1})
+
+        pieces = gap.disc_pieces(aalto, 16000, frozenset({"0000003", "0000001"}))
+
+        assert [len(disc) for disc in pieces] == [2, 1]
+        assert all(piece.size == 1600 for disc in pieces for piece in disc)
+        # Resampling is linear, so the step heights keep their order after it.
+        spreads = [float(np.ptp(piece)) for disc in pieces for piece in disc]
+        assert spreads[0] < spreads[1] < spreads[2]
+
+    def test_a_given_disc_with_no_segment_file_is_refused(self, tmp_path: Path) -> None:
+        aalto = _aalto_dir(tmp_path, {"0000001": 1})
+        with pytest.raises(gap.GapError, match="no segment files"):
+            gap.disc_pieces(aalto, 16000, frozenset({"0000001", "0000009"}))
+
+    def test_phase0_reads_the_evaluation_discs(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        aalto = _aalto_dir(tmp_path, {"0000001": 1, "0000002": 2})
+        split = DiscSplit(evaluation=("0000002",), validation=("0000001",), training=())
+        monkeypatch.setattr(gap, "load_split", lambda: split)
+
+        pieces = gap.great78_pieces(aalto, 16000)
+
+        expected = gap.disc_pieces(aalto, 16000, frozenset({"0000002"}))
+        assert len(pieces) == 1
+        assert [p.tolist() for p in pieces[0]] == [p.tolist() for p in expected[0]]
+
+
+def _canonical(path: Path, protocol: Protocol) -> CanonicalFile:
+    """A canonical file of a tone whose level changes every few seconds, long enough to hold
+    more eligible frames than one recording contributes."""
+    rate = protocol.canonicalisation.resample.target_sample_rate
+    t = np.arange(rate * 150) / rate
+    level = 0.05 + 0.2 * (np.floor(t / 3) % 4)
+    samples = level * np.sin(2 * np.pi * 220 * t) + 0.01 * np.random.default_rng(3).normal(
+        size=t.size
+    )
+    data = samples.astype("<f8").tobytes()
+    path.write_bytes(data)
+    digest = hashlib.sha256(data).hexdigest()
+    return CanonicalFile(path, digest, t.size, "b" * 64, "c" * 64)
+
+
+class TestCanonicalFrameIndices:
+    """The frame selection, given a canonical file rather than a walk admission."""
+
+    def test_the_admission_form_selects_what_the_canonical_form_selects(
+        self, protocol: Protocol, tmp_path: Path
+    ) -> None:
+        canonical = _canonical(tmp_path / "recording.f64", protocol)
+        admission = Admission(
+            stratum="solo_piano",
+            partition=Partition("demo"),
+            position=1,
+            identifier="recording",
+            cluster="performer",
+            canonical_path=canonical.path,
+            canonical_sha256=canonical.sha256,
+            samples=canonical.samples,
+            raw_sha256=canonical.raw_sha256,
+            decoded_pcm_sha256=canonical.decoded_pcm_sha256,
+        )
+
+        waveform, framed, indices = gap.canonical_frame_indices(canonical, protocol)
+        _, _, from_admission = gap.frame_indices(admission, protocol)
+
+        assert waveform.sha256 == canonical.sha256
+        assert len(indices) == gap.FRAMES_PER_RECORDING < len(framed.frames)
+        assert indices == from_admission
 
 
 class _Identity:
