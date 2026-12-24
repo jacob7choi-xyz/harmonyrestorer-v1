@@ -6,13 +6,15 @@ This document records, for each model v2 arm, the checkpoint that the selection 
 
 ## The runs
 
-Both arms ran on the Compute Engine VM described in `docs/model-v2-gcp-run.md`, from 2026-12-17 12:10 UTC to 2026-12-21 05:26 UTC, 100 epochs each, with no restarts. Both recorded the same `run_sha256`, `e180643159cb06f66a56eb20a70ea1e3c8d7cb9de0560d22fc15817b7534ef79`, in their `train_config.json`, and both were validated on `data/pairs_v2_2/mixed/validation`.
+Both arms ran on the Compute Engine VM described in `docs/model-v2-gcp-run.md`, one after the other, 100 epochs each, with no restarts: `synthetic` from 2026-12-17 12:11 UTC to 2026-12-19 08:48 UTC, and `mixed` from 2026-12-19 08:49 UTC to 2026-12-21 05:25 UTC. Each start is the attempt line its part log writes in UTC, and each end is its log's `Training complete` line, whose timestamp carries no zone and is read as UTC. Both recorded the same `run_sha256`, `e180643159cb06f66a56eb20a70ea1e3c8d7cb9de0560d22fc15817b7534ef79`, in their `train_config.json`, and both were validated on `data/pairs_v2_2/mixed/validation`. <!-- pragma: allowlist secret -->
 
-The run directories were copied from the bucket's `runs/v2_synthetic_2/` and `runs/v2_mixed_2/` to `data/training_runs/` on 2026-12-23. All 211 copied objects matched the bucket's size and MD5. The digests below were computed on those local copies.
+The run directories `runs/v2_synthetic_2/` and `runs/v2_mixed_2/`, the two part logs and the `runs/runner_2.done` marker were copied from the bucket to `data/training_runs/` on 2026-12-23. All 211 copied objects matched the bucket's size and MD5. The digests below were computed on those local copies.
 
 ## Selection
 
 The rule takes, per arm, the epoch with the lowest selection metric in `history.jsonl`, and the earliest such epoch if two are equal. Neither arm has a tie at its minimum.
+
+> **Note:** `dataset/train.py` computes the selection metric as the mean of per-batch means over the validation side, as each run's `train_config.json` records. The validation side's 11,160 pairs make 698 batches of 16, the last holding 8 pairs, and that last batch counts as much as a full one, so it is not a mean weighted by pair. The rule in `docs/model-v2-evaluation.md` says the metric is computed on the whole validation side and does not specify the averaging.
 
 | Arm | Selected epoch | Selection metric | Last epoch | Selection metric |
 |---|---|---|---|---|
