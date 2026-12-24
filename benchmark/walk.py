@@ -35,6 +35,7 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from enum import StrEnum
 from pathlib import Path
+from types import MappingProxyType
 from typing import Any, ClassVar
 
 import numpy as np
@@ -736,7 +737,31 @@ def partition_plan(stratum: Stratum) -> tuple[str, ...]:
     return tuple(name for name in stratum.partition_order for _ in range(stratum.partitions[name]))
 
 
-def _fetch_for(stratum: Stratum, inputs: WalkInputs) -> FetchFn:
+SKIPPED = "skipped"
+
+
+@dataclass(frozen=True)
+class StratumPlan:
+    """How one stratum is walked.
+
+    Attributes:
+        seed: The seed of the stratum's walk order.
+        partitions: The partition of each admission position: position k is element k-1.
+        excluded: Identifiers that are skipped where they fall in the order, never fetched, each
+            mapped to the code its audit line carries.
+    """
+
+    seed: int
+    partitions: tuple[str, ...]
+    excluded: Mapping[str, str] = field(default_factory=lambda: MappingProxyType({}))
+
+
+def protocol_plan(protocol: Protocol, stratum: Stratum) -> StratumPlan:
+    """The protocol's own plan for *stratum*: its seed and partitions, and nothing excluded."""
+    return StratumPlan(protocol.selection.seed, partition_plan(stratum))
+
+
+def fetch_for(stratum: Stratum, inputs: WalkInputs) -> FetchFn:
     """The fetch that applies to *stratum*: the archive's for chamber, the item's otherwise."""
     if isinstance(stratum, ZenodoArchiveStratum):
         return inputs.chamber.fetch
@@ -764,6 +789,20 @@ def _audit_line(
         "partition": None if placed is None else placed.partition,
         "admission_position": None if placed is None else placed.position,
         "details": outcome.evidence.to_json(),
+    }
+
+
+def _skipped_line(stratum: str, position: int, identifier: str, code: str) -> dict[str, Any]:
+    """The audit record of a candidate the plan excludes: skipped where it falls, never fetched."""
+    return {
+        "stratum": stratum,
+        "position": position,
+        "identifier": identifier,
+        "outcome": SKIPPED,
+        "code": code,
+        "partition": None,
+        "admission_position": None,
+        "details": {},
     }
 
 
@@ -858,20 +897,59 @@ def _record_invalid(
     return outcome
 
 
-def _walk_stratum(
-    ctx: WalkContext, stratum: Stratum, universe: CandidateUniverse, deps: WalkDeps
+def _settle_unadmitted(
+    ctx: WalkContext,
+    stratum: Stratum,
+    position: int,
+    outcome: Rejected | AwaitingAdjudication | RunInvalid,
+    out_dir: Path,
+) -> AwaitingAdjudication | RunInvalid | None:
+    """Audit a candidate that was not admitted, and return the halt or invalid that stops the run.
+
+    A rejection's worker output is discarded and the walk goes on, so None is returned for it.
+    """
+    ctx.audit.append(_audit_line(stratum.name, position, outcome, None))
+    if isinstance(outcome, Rejected):
+        _discard(out_dir)
+        return None
+    if isinstance(outcome, AwaitingAdjudication):
+        _write_halt(ctx, stratum, position, outcome)
+        return outcome
+    return _record_invalid(ctx.layout, stratum.name, outcome, position)
+
+
+def walk_stratum(
+    ctx: WalkContext,
+    stratum: Stratum,
+    universe: CandidateUniverse,
+    deps: WalkDeps,
+    stratum_plan: StratumPlan,
 ) -> StratumWalk | RunInvalid | AwaitingAdjudication:
     """Walk one stratum in its seeded order until its partitions fill or its universe runs out.
 
     A halt or a run invalid is returned to the caller, which stops the whole run. Its record is
     written here, where the stratum and position are known.
+
+    Args:
+        ctx: The protocol, run layout, audit trail and walk state the strata share.
+        stratum: The stratum walked.
+        universe: The stratum's frozen candidates.
+        deps: The fetch, canonicalisation and feature functions.
+        stratum_plan: The order's seed, the partitions to fill, and the identifiers to skip.
+
+    Returns:
+        The stratum's walk, or the halt or invalid outcome that stopped it.
     """
-    plan = partition_plan(stratum)
+    plan = stratum_plan.partitions
     by_id = {listed.identifier: listed for listed in universe.files}
     placed: list[PlacedAdmission] = []
-    for position, identifier in enumerate(walk_order(by_id, ctx.protocol.selection.seed), start=1):
+    for position, identifier in enumerate(walk_order(by_id, stratum_plan.seed), start=1):
         if len(placed) == len(plan):
             break
+        if identifier in stratum_plan.excluded:
+            code = stratum_plan.excluded[identifier]
+            ctx.audit.append(_skipped_line(stratum.name, position, identifier, code))
+            continue
         out_dir = ctx.layout.candidate_dir(stratum.name, position)
         outcome = _examine_or_invalid(ctx, stratum, by_id[identifier], deps, out_dir)
         if isinstance(outcome, Admitted):
@@ -880,14 +958,9 @@ def _walk_stratum(
             ctx.state.record_admission(outcome.admission)
             ctx.audit.append(_audit_line(stratum.name, position, outcome, entry))
             continue
-        ctx.audit.append(_audit_line(stratum.name, position, outcome, None))
-        if isinstance(outcome, Rejected):
-            _discard(out_dir)
-        elif isinstance(outcome, AwaitingAdjudication):
-            _write_halt(ctx, stratum, position, outcome)
-            return outcome
-        else:
-            return _record_invalid(ctx.layout, stratum.name, outcome, position)
+        stop = _settle_unadmitted(ctx, stratum, position, outcome, out_dir)
+        if stop is not None:
+            return stop
     status = "complete" if len(placed) == len(plan) else "short"
     logger.info(
         "Stratum %s %s with %d of %d admissions", stratum.name, status, len(placed), len(plan)
@@ -974,8 +1047,9 @@ def run_walk(
     )
     walks: list[StratumWalk] = []
     for stratum in protocol.selection.strata:
-        deps = WalkDeps(_fetch_for(stratum, inputs), inputs.canonicalise, inputs.features)
-        walk = _walk_stratum(ctx, stratum, inputs.universes[stratum.name], deps)
+        deps = WalkDeps(fetch_for(stratum, inputs), inputs.canonicalise, inputs.features)
+        plan = protocol_plan(protocol, stratum)
+        walk = walk_stratum(ctx, stratum, inputs.universes[stratum.name], deps, plan)
         if not isinstance(walk, StratumWalk):
             return walk
         walks.append(walk)

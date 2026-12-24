@@ -57,14 +57,21 @@ from benchmark.run_walk import main, new_run_layout, prepare_chamber
 from benchmark.runner import CanonicalFileError
 from benchmark.selection import walk_order
 from benchmark.walk import (
+    AuditTrail,
     AwaitingAdjudication,
     ChamberPreparation,
     MetadataUnavailable,
     RunInvalid,
     RunLayout,
+    StratumPlan,
+    StratumWalk,
+    WalkContext,
     WalkRun,
+    WalkState,
     archive_retries_invalid,
+    protocol_plan,
     run_walk,
+    walk_stratum,
 )
 
 AUDIT_KEYS = {
@@ -277,6 +284,104 @@ class TestWalkCompletes:
         assert status == {"solo_piano": ("complete", 2), "chamber": ("short", 1)}
         manifest = json.loads((layout.root / NO_MANIFEST).read_text())
         assert manifest["strata"]["chamber"] == {"status": "short", "admitted": 1}
+
+
+class TestStratumPlan:
+    """A stratum walked under a plan: its own seed, its partitions, and identifiers to skip."""
+
+    SKIP_CODE = "EXCLUDED_FOR_TEST"
+
+    def _piano_walk(
+        self, layout: RunLayout, protocol: Protocol, count: int, plan_for: Any
+    ) -> tuple[World, list[ListedFile], StratumWalk | RunInvalid | AwaitingAdjudication]:
+        """Walk *count* fake piano candidates under the plan *plan_for* builds from the ids."""
+        world = World(layout.root, protocol)
+        files = add_piano(world, count)
+        inputs = Harness(world, protocol, layout).inputs(
+            {"solo_piano": universe_of(protocol, "solo_piano", files)}
+        )
+        ctx = WalkContext(
+            protocol=protocol,
+            layout=layout,
+            audit=AuditTrail(layout.audit_path),
+            state=WalkState(
+                training=inputs.training, training_references=inputs.training_references
+            ),
+            musicnet_metadata=inputs.musicnet_metadata,
+        )
+        stratum = stratum_named(protocol, "solo_piano")
+        plan = plan_for([f.identifier for f in files])
+        walk = walk_stratum(ctx, stratum, inputs.universes["solo_piano"], world.deps(), plan)
+        return world, files, walk
+
+    def test_an_excluded_identifier_is_skipped_at_its_position_and_never_fetched(
+        self, layout: RunLayout, protocol: Protocol
+    ) -> None:
+        """The first and third candidates in the order are skipped with the plan's code. Their
+        positions still count, and the two admissions come from the second and fourth."""
+        seed = protocol.selection.seed
+
+        def plan_for(ids: list[str]) -> StratumPlan:
+            order = walk_order(ids, seed)
+            excluded = {order[0]: self.SKIP_CODE, order[2]: self.SKIP_CODE}
+            return StratumPlan(seed, ("test", "test"), excluded)
+
+        world, files, walk = self._piano_walk(layout, protocol, 5, plan_for)
+        order = walk_order([f.identifier for f in files], seed)
+        lines = read_lines(layout.audit_path)
+        assert [(r["position"], r["identifier"], r["outcome"], r["code"]) for r in lines] == [
+            (1, order[0], "skipped", self.SKIP_CODE),
+            (2, order[1], "admitted", None),
+            (3, order[2], "skipped", self.SKIP_CODE),
+            (4, order[3], "admitted", None),
+        ]
+        assert all(set(r) == AUDIT_KEYS for r in lines)
+        assert order[0] not in world.fetched and order[2] not in world.fetched
+        assert isinstance(walk, StratumWalk)
+        assert [p.admission.identifier for p in walk.placed] == [order[1], order[3]]
+
+    def test_a_skipped_candidate_changes_no_state(
+        self, layout: RunLayout, protocol: Protocol
+    ) -> None:
+        """Every candidate skipped: no fetch, no worker output, no admission, and a short walk."""
+        seed = protocol.selection.seed
+
+        def plan_for(ids: list[str]) -> StratumPlan:
+            return StratumPlan(seed, ("test",), dict.fromkeys(ids, self.SKIP_CODE))
+
+        world, _, walk = self._piano_walk(layout, protocol, 3, plan_for)
+        assert world.fetched == [] and world.canonicalised == []
+        assert isinstance(walk, StratumWalk)
+        assert (walk.status, walk.placed) == ("short", ())
+        assert not any((layout.root / "candidates").iterdir())
+
+    def test_the_plan_seed_orders_the_walk(self, layout: RunLayout, protocol: Protocol) -> None:
+        """A seed other than the protocol's gives that seed's order, not the protocol's."""
+        other = protocol.selection.seed + 1
+
+        def plan_for(_: list[str]) -> StratumPlan:
+            return StratumPlan(other, ("test", "test", "test"))
+
+        _, files, _ = self._piano_walk(layout, protocol, 6, plan_for)
+        ids = [f.identifier for f in files]
+        expected = walk_order(ids, other)
+        assert expected[:3] != walk_order(ids, protocol.selection.seed)[:3]
+        assert [r["identifier"] for r in read_lines(layout.audit_path)] == list(expected[:3])
+
+    def test_the_protocol_plan_is_the_protocol_seed_and_partitions(
+        self, protocol: Protocol
+    ) -> None:
+        """run_walk walks each stratum under this plan, so v14 runs are unchanged by plans."""
+        stratum = stratum_named(protocol, "solo_piano")
+        plan = protocol_plan(protocol, stratum)
+        expected = tuple(
+            name for name in stratum.partition_order for _ in range(stratum.partitions[name])
+        )
+        assert (plan.seed, plan.partitions, dict(plan.excluded)) == (
+            protocol.selection.seed,
+            expected,
+            {},
+        )
 
 
 class TestManifest:
