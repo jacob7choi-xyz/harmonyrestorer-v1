@@ -107,14 +107,79 @@ run "security (bandit)" "${UV_RUN[@]}" bandit -r backend/app/ ops/ -x ops/kill_s
 # to that artifact.
 ADVISORY_VERSION_MAPPED_PACKAGES="torch"
 #
-# No advisory is waived. The last two waivers were removed with the upgrade to torch
-# 2.14.1, a release later than the 2.13.0 fix for PYSEC-2025-194. That torch requires
-# setuptools>=77.0.3, which allows releases later than the 83.0.0 fix for PYSEC-2026-3447;
-# the setuptools<82 requirement of torch 2.12.1+cpu did not. Git history holds the
-# waivers' reasoning and the version-binding and tripwire checks that guarded them. The
-# audit step now fails on any advisory pip-audit reports.
+# Earlier waivers for PYSEC-2025-194 (torch) and PYSEC-2026-3447 (setuptools) were
+# removed with the upgrade to torch 2.14.1, a release later than the 2.13.0 fix for the
+# first, whose setuptools>=77.0.3 requirement allows releases later than the 83.0.0 fix
+# for the second. Git history holds their reasoning. Every advisory pip-audit reports
+# fails the gate except the one waived below, and that waiver reopens by itself when the
+# assumptions it rests on stop holding.
+#
+# CVE-2026-137940 / GHSA-rr9w-vmjp-9cg9, pillow, medium, published 2026-12-22. ImageMath's
+# integer divide and modulo do not guard INT32_MIN divided by -1, which raises a hardware
+# divide exception; a crafted TIFF can carry that value. The advisory covers <= 13.0.0
+# and names no fixed release, and 13.0.0 was the newest release on PyPI when this was
+# written, so there is nothing to upgrade to. pillow is not a direct dependency: it
+# arrives through audio-separator, onnx2torch-py313 and torchvision.
+#
+# Waived on reachability: the flaw needs a caller of ImageMath. When this was written no
+# tracked Python file named ImageMath, and no installed package outside Pillow's own PIL
+# directory did either. The checks below repeat both searches on every run. They are
+# tripwires on names, not proof: a package could reach ImageMath without spelling it,
+# for example through getattr, and a search cannot see that.
+WAIVED_PILLOW_ADVISORY="CVE-2026-137940"
+WAIVED_PILLOW_PACKAGE="pillow"
+WAIVED_PILLOW_VERSION="13.0.0"
 
+# A waiver reasoned about one version says nothing about another, so any change to the
+# waived package's version reopens the finding rather than inheriting the exception.
+assert_waived_version() {
+  local advisory="$1" package="$2" expected="$3" req="$4" actual
+  actual="$(sed -nE "s/^${package}==([^ ]+)\$/\\1/p" "$req")"
+  if [ "$actual" != "$expected" ]; then
+    printf '%s is %s, but %s is waived only for %s. Re-establish applicability.\n' \
+      "$package" "${actual:-absent}" "$advisory" "$expected"
+    return 1
+  fi
+}
 
+# grep and git grep exit 0 on a match and 1 on none. Any other status is a search that
+# failed, such as an unreadable file, and it fails the waiver: treating it as no match
+# would let a broken search keep the exception open.
+imagemath_search_outcome() {
+  local status="$1" where="$2"
+  case "$status" in
+    0)
+      printf '%s now names ImageMath, so the basis for %s no longer holds.\n' \
+        "$where" "$WAIVED_PILLOW_ADVISORY"
+      return 1
+      ;;
+    1) return 0 ;;
+    *)
+      printf '%s could not be searched (exit %s), so the basis for %s is unchecked.\n' \
+        "$where" "$status" "$WAIVED_PILLOW_ADVISORY"
+      return 1
+      ;;
+  esac
+}
+
+# The reachability tripwire. Its test file is excluded because it has to name ImageMath
+# to plant references. A site-packages directory that is not there fails, since a search
+# of nothing would otherwise read as finding nothing.
+assert_imagemath_unreferenced() {
+  local site_packages="$1" status=0
+  git grep -q 'ImageMath' -- '*.py' ':!scripts/tests/test_gate_advisory_waiver.py' \
+    || status=$?
+  imagemath_search_outcome "$status" "tracked source" || return 1
+  if [ ! -d "$site_packages" ]; then
+    printf '%s %s does not exist and could not be searched, so the basis for %s is unchecked.\n' \
+      "site-packages" "$site_packages" "$WAIVED_PILLOW_ADVISORY"
+    return 1
+  fi
+  status=0
+  grep -rq --include='*.py' --exclude-dir=PIL 'ImageMath' "$site_packages" || status=$?
+  imagemath_search_outcome "$status" "an installed package outside PIL" || return 1
+}
+# End of advisory waivers.
 
 AUDIT_REQ="$(mktemp)"
 AUDIT_JSON="$(mktemp)"
@@ -123,7 +188,7 @@ AUDIT_JSON="$(mktemp)"
 trap 'rm -f "$AUDIT_REQ" "$AUDIT_JSON"' EXIT
 
 audit_dependencies() {
-  local req="$AUDIT_REQ" skipped normalise
+  local req="$AUDIT_REQ" skipped normalise site_packages
   # Only torch is mapped from its runtime identity to its advisory identity.
   normalise="s/^(${ADVISORY_VERSION_MAPPED_PACKAGES})==([^+]+)\\+[A-Za-z0-9._]+\$/\\1==\\2/"
 
@@ -133,13 +198,21 @@ audit_dependencies() {
   uv pip freeze | grep -vE '^(-e |harmonyrestorer([=<>@ ]|$))' | sed -E "$normalise" >"$req" \
     || return 1
 
+  # In a uv virtual environment purelib and platlib are one directory, which holds PIL.
+  site_packages="$("${UV_RUN[@]}" python -c \
+    'import sysconfig; print(sysconfig.get_paths()["purelib"])')" || return 1
+  assert_waived_version \
+    "$WAIVED_PILLOW_ADVISORY" "$WAIVED_PILLOW_PACKAGE" "$WAIVED_PILLOW_VERSION" "$req" \
+    || return 1
+  assert_imagemath_unreferenced "$site_packages" || return 1
+
   # --disable-pip alongside --no-deps is what actually prevents resolution. --no-deps
   # by itself still let the pip-backed collector expand the dependency closure, which is
   # how a fabricated base-version torch requirement dragged 19 CUDA packages into the
   # report on Linux while passing on macOS, where that closure happened to be a subset
   # of what was already installed.
   "${UV_RUN[@]}" pip-audit --requirement "$req" --no-deps --disable-pip --format json \
-    >"$AUDIT_JSON" || return 1
+    --ignore-vuln "$WAIVED_PILLOW_ADVISORY" >"$AUDIT_JSON" || return 1
 
   # Coverage is asserted by identity, not by absence of complaint. Checking only for
   # skip_reason would miss a package pip-audit drops from its report entirely, since a
