@@ -136,7 +136,45 @@ def test_a_search_error_fails_closed(tmp_path: Path) -> None:
     assert "now names ImageMath" not in result.stdout
 
 
+def test_a_directory_named_pil_inside_another_package_is_searched(tmp_path: Path) -> None:
+    """Only Pillow's own top-level PIL is skipped, not any directory that shares its name."""
+    repo, site = _workspace(tmp_path, "import numpy\n", "import PIL.Image\n")
+    nested = site / "other" / "PIL"
+    nested.mkdir()
+    (nested / "use.py").write_text("from PIL import ImageMath\n", encoding="utf-8")
+    result = _run(f'assert_imagemath_unreferenced "{site}"', repo)
+    assert result.returncode == 1
+    assert "installed package" in result.stdout
+
+
+def test_every_given_site_packages_is_searched(tmp_path: Path) -> None:
+    """A reference in the second directory, as platlib would be, trips the waiver."""
+    repo, site = _workspace(tmp_path, "import numpy\n", "import PIL.Image\n")
+    platlib = tmp_path / "platlib"
+    (platlib / "compiled").mkdir(parents=True)
+    (platlib / "compiled" / "use.py").write_text("from PIL import ImageMath\n", encoding="utf-8")
+    result = _run(f'assert_imagemath_unreferenced "{site}" "{platlib}"', repo)
+    assert result.returncode == 1
+    assert "installed package" in result.stdout
+
+
+def _code_lines() -> list[str]:
+    """The gate's lines with comment lines left out, so a flag in a comment does not count."""
+    lines = GATE.read_text(encoding="utf-8").splitlines()
+    return [line for line in lines if not line.lstrip().startswith("#")]
+
+
 def test_the_audit_ignores_only_the_waived_advisory() -> None:
-    """pip-audit is told to ignore one advisory, through the waiver's own variable."""
-    text = GATE.read_text(encoding="utf-8")
-    assert re.findall(r"--ignore-vuln\s+(\S+)", text) == ['"$WAIVED_PILLOW_ADVISORY"']
+    """pip-audit is told to ignore one advisory, through the waiver's own variable.
+
+    This reads the gate's text. That pip-audit honours the flag is shown by the gate's
+    audit step passing while pip-audit reports the advisory without it.
+    """
+    flags = [m for line in _code_lines() for m in re.findall(r"--ignore-vuln\s+(\S+)", line)]
+    assert flags == ['"$WAIVED_PILLOW_ADVISORY"']
+
+
+def test_the_audit_searches_both_purelib_and_platlib() -> None:
+    """The gate passes both install directories to the tripwire, read from the gate's text."""
+    calls = [line.strip() for line in _code_lines() if "assert_imagemath_unreferenced " in line]
+    assert calls == ['assert_imagemath_unreferenced "$purelib" "$platlib" || return 1']
