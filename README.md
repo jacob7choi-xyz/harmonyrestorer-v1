@@ -201,7 +201,7 @@ Current dataset: 145 tracks from 14 composers, 29,240 clean frames, 146,200 trai
 
 ## OpGAN
 
-From-scratch implementation of **1D Operational GANs** based on [Ince et al. 2022](https://arxiv.org/abs/2212.14618), living in `backend/app/models/`. Training script at `dataset/train.py` supports CUDA mixed precision, checkpoint resume, and gradient health monitoring.
+A from-scratch **1D Operational GAN** in `backend/app/models/`. Its generator and discriminator layout follows [Ince et al. 2022](https://arxiv.org/abs/2212.14618); its operator layer is not that paper's generative neuron, as [docs/references.md](docs/references.md) describes. Training script at `dataset/train.py` supports CUDA mixed precision, checkpoint resume, and gradient health monitoring.
 
 ### Benchmark Results
 
