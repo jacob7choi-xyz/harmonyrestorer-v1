@@ -1,9 +1,13 @@
 """1D Operational GAN for audio denoising.
 
-Based on "Blind Restoration of Real-World Audio by 1D Operational GANs"
-(Ince et al., 2022). Generator uses a 10-layer U-Net with Self-ONN
-encoder/decoder and skip connections. Discriminator uses Self-ONN only in
-the first layer for feature extraction, with standard convolutions for speed.
+The layout follows "Blind Restoration of Real-World Audio by 1D Operational GANs"
+(Ince et al., 2022): the generator is a U-Net with skip connections and upsampling in place of
+transposed convolutions. Its five encoder and four decoder layers are the operator layer in
+`self_onn.py`, which is not the paper's generative neuron; that module describes the
+difference. Its bottleneck and output layers are standard convolutions, where the paper's
+figure shows Self-ONN layers throughout. The discriminator uses one operator layer, with q=2
+when trained by `dataset/train.py`, followed by standard convolutions, where the paper uses six
+Self-ONN layers with Q=3.
 """
 
 from __future__ import annotations

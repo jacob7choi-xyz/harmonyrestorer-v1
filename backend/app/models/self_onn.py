@@ -1,8 +1,16 @@
-"""Self-Organizing Neural Network (Self-ONN) 1D convolutional layer.
+"""The 1D operator layer that the OpGAN's generator and discriminator are built from.
 
-Based on "Blind Restoration of Real-World Audio by 1D Operational GANs"
-(Ince et al., 2022). Implements learnable operator selection (sin, cos,
-tanh, exp, linear) via softmax-weighted combination.
+The layer convolves its input with q kernels, applies one fixed function to each result (the
+first q of linear, sin, cos, tanh and exp), and sums the q results per output channel with
+weights from a softmax over learned values.
+
+It keeps the Self-ONN name, but it is not the generative neuron of Self-Organized Operational
+Neural Networks (Kiranyaz et al., 2020) or of the 1D Operational GANs paper this model follows
+(Ince et al., 2022). There, each neuron raises its input to the powers 1 to q and convolves
+each power with its own kernel, a truncated Maclaurin series, and tanh activations keep the
+input near zero, where the series holds. Here the functions are applied after the convolution,
+and the generator places LeakyReLU between layers. The 2020 paper considers building a nodal
+operator from standard functions such as sin and exp and does not use it, citing stability.
 """
 
 from __future__ import annotations
@@ -77,7 +85,7 @@ class OptimizedConv1DSelfONN(nn.Module):
     def _initialize_weights(self) -> None:
         """LeCun-normal scale times 0.3: std = 0.3 * sqrt(1 / fan_in).
 
-        fan_in counts in_channels * kernel_size; the q power terms are not counted.
+        fan_in counts in_channels * kernel_size; the q operator kernels are not counted.
         """
         fan_in = self.in_channels * self.kernel_size
         std = math.sqrt(1.0 / fan_in) * 0.3
