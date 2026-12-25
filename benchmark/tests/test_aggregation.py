@@ -14,7 +14,9 @@ from benchmark.aggregation import (
     _cluster_members,
     _selected_recordings,
     bootstrap_means,
+    cluster_bootstrap_means,
     median,
+    percentile_interval,
     summarise,
 )
 from benchmark.protocol import Protocol, load_protocol
@@ -147,6 +149,49 @@ class TestBootstrapMeans:
         members = [[0, 1], [2, 3, 4], [5], [6, 7, 8], [9, 10, 11]]
         means = bootstrap_means(np.vstack([values, values + 1.0]), members, protocol)
         np.testing.assert_allclose(means[1] - means[0], 1.0, rtol=0, atol=1e-12)
+
+
+class TestClusterBootstrapMeans:
+    """Tests for the cluster bootstrap with its seed and iteration count given by the caller."""
+
+    def test_the_draws_come_from_the_given_seed_not_the_protocols(self, protocol: Protocol) -> None:
+        """Seed 20261209 and the protocol's seed give different first draws over these clusters,
+        so a fallback to the protocol's seed would fail this test."""
+        values = np.arange(6, dtype=np.float64) ** 2
+        members = [[0, 1], [2], [3, 4, 5]]
+
+        def expected(seed: int) -> list[float]:
+            generator = np.random.Generator(np.random.PCG64(seed))
+            draws = [generator.integers(0, 3, size=3) for _ in range(4)]
+            return [values[[i for c in draw for i in members[c]]].mean() for draw in draws]
+
+        means = cluster_bootstrap_means(values[None, :], members, seed=20261209, iterations=4)
+
+        assert protocol.aggregation.bootstrap.seed != 20261209
+        assert expected(20261209) != expected(protocol.aggregation.bootstrap.seed)
+        assert means.shape == (1, 4)
+        np.testing.assert_allclose(means[0], expected(20261209), rtol=0, atol=1e-12)
+
+    def test_the_protocol_form_is_the_given_form_with_the_protocols_values(
+        self, protocol: Protocol
+    ) -> None:
+        config = protocol.aggregation.bootstrap
+        values = np.random.default_rng(1).normal(size=(2, 7))
+        members = [[0, 1, 2], [3], [4, 5], [6]]
+
+        given = cluster_bootstrap_means(
+            values, members, seed=config.seed, iterations=config.iterations
+        )
+
+        np.testing.assert_array_equal(bootstrap_means(values, members, protocol), given)
+
+
+class TestPercentileInterval:
+    """Tests for the linear-interpolation percentile interval."""
+
+    def test_the_bounds_are_the_tails_of_the_confidence(self) -> None:
+        interval = percentile_interval(np.arange(101, dtype=np.float64), 0.95)
+        assert (interval.low, interval.high) == (2.5, 97.5)
 
 
 class TestSummarise:

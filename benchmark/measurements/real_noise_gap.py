@@ -31,7 +31,7 @@ import json
 import logging
 import struct
 import tempfile
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
 
@@ -62,7 +62,9 @@ from benchmark.systems_stage import (
 
 __all__ = [
     "GateResult",
+    "canonical_frame_indices",
     "demo_admissions",
+    "disc_pieces",
     "gate",
     "noise_excerpt",
     "recording_interval",
@@ -208,22 +210,31 @@ class NoiseBanks:
     freesound: Pieces
 
 
+def disc_pieces(aalto_dir: Path, rate: int, discs: Collection[str]) -> list[Pieces]:
+    """The given discs' segments, grouped by disc in disc order, each disc's in name order.
+
+    Raises:
+        GapError: If a given disc has no segment file.
+    """
+    wanted = frozenset(discs)
+    by_disc: dict[str, list[Path]] = {}
+    for name, folder in recording_dirs(aalto_dir).items():
+        disc = disc_number(name)
+        if disc in wanted:
+            files = sorted(path for path in folder.rglob("*") if path.is_file())
+            by_disc.setdefault(disc, []).extend(files)
+    if set(by_disc) != wanted:
+        raise GapError(f"{len(wanted - set(by_disc))} of the discs have no segment files")
+    return [[_mono_at(path, rate) for path in by_disc[disc]] for disc in sorted(by_disc)]
+
+
 def great78_pieces(aalto_dir: Path, rate: int) -> list[Pieces]:
-    """The evaluation discs' segments, grouped by disc, each disc's segments in name order.
+    """The evaluation discs' segments, as `disc_pieces` groups them.
 
     Raises:
         GapError: If an evaluation disc has no segment file.
     """
-    evaluation = set(load_split().evaluation)
-    by_disc: dict[str, list[Path]] = {}
-    for name, folder in recording_dirs(aalto_dir).items():
-        disc = disc_number(name)
-        if disc in evaluation:
-            files = sorted(path for path in folder.rglob("*") if path.is_file())
-            by_disc.setdefault(disc, []).extend(files)
-    if set(by_disc) != evaluation:
-        raise GapError("some evaluation discs have no segment files")
-    return [[_mono_at(path, rate) for path in by_disc[disc]] for disc in sorted(by_disc)]
+    return disc_pieces(aalto_dir, rate, load_split().evaluation)
 
 
 def freesound_pieces(freesound_dir: Path, rate: int) -> Pieces:
@@ -255,10 +266,7 @@ def _seed(canonical_sha256: str, index: int, condition: str) -> np.random.Genera
 def frame_indices(
     admission: Admission, protocol: Protocol
 ) -> tuple[CanonicalWaveform, FramedWaveform, list[int]]:
-    """A recording's waveform, its frames, and its measured frame indices.
-
-    The indices are up to `FRAMES_PER_RECORDING` eligible frames at evenly spaced positions.
-    """
+    """`canonical_frame_indices` for a walk admission's canonical file."""
     canonical = CanonicalFile(
         path=admission.canonical_path,
         sha256=admission.canonical_sha256,
@@ -266,7 +274,17 @@ def frame_indices(
         raw_sha256=admission.raw_sha256,
         decoded_pcm_sha256=admission.decoded_pcm_sha256,
     )
-    waveform = CanonicalWaveform(samples=canonical.load(), sha256=admission.canonical_sha256)
+    return canonical_frame_indices(canonical, protocol)
+
+
+def canonical_frame_indices(
+    canonical: CanonicalFile, protocol: Protocol
+) -> tuple[CanonicalWaveform, FramedWaveform, list[int]]:
+    """A recording's waveform, its frames, and its measured frame indices.
+
+    The indices are up to `FRAMES_PER_RECORDING` eligible frames at evenly spaced positions.
+    """
+    waveform = CanonicalWaveform(samples=canonical.load(), sha256=canonical.sha256)
     framed = frame(waveform, protocol.framing)
     verdicts = frame_verdicts(framed, frame_floors(framed, protocol.eligibility), protocol.metrics)
     eligible = [index for index, verdict in enumerate(verdicts) if verdict.eligible]
