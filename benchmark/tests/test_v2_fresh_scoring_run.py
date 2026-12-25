@@ -2,15 +2,13 @@
 
 from __future__ import annotations
 
-import hashlib
 import json
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-import numpy as np
 import pytest
-import soundfile as sf
+from v2_scoring_fakes import failing_factory, fake_loader, forbidden_factory, gain_factory
 
 from benchmark.measurements import v2_fresh_scoring_run as run
 from benchmark.measurements.real_noise_gap import SNR_GRID_DB
@@ -19,16 +17,10 @@ from benchmark.measurements.v2_fresh_scoring_inputs import (
     FRESH_MANIFEST_SHA256,
     MIXED,
     SYNTHETIC,
-    V1,
-    Checkpoint,
-    FreshRecording,
-    NamedSystem,
     ScoringInputError,
 )
 from benchmark.protocol import Protocol, load_protocol
-from benchmark.runner import CanonicalFile
 
-RATE = 16000
 STAMP = datetime(2026, 12, 25, 1, 2, 3, tzinfo=UTC)
 
 
@@ -38,79 +30,11 @@ def protocol() -> Protocol:
     return load_protocol()
 
 
-class _Gain:
-    """An engine that returns its input times `gain`."""
-
-    def __init__(self, gain: float) -> None:
-        self.gain = gain
-
-    def denoise(self, input_path: Path) -> Path:
-        samples, rate = sf.read(str(input_path), dtype="float64")
-        output = input_path.with_name(f"out-{self.gain}.wav")
-        sf.write(str(output), samples * self.gain, rate, subtype="FLOAT")
-        return output
-
-
-class _Fails:
-    """An engine whose call fails."""
-
-    def denoise(self, input_path: Path) -> Path:
-        raise RuntimeError("engine fault")
-
-
-_GAINS = {V1: 1.0, SYNTHETIC: 0.9, MIXED: 0.8}
-
-
-def _factory(checkpoint: Checkpoint, output_dir: Path) -> NamedSystem:
-    return NamedSystem(checkpoint.system, _Gain(_GAINS[checkpoint.system]))
-
-
-def _failing_factory(checkpoint: Checkpoint, output_dir: Path) -> NamedSystem:
-    if checkpoint.system == MIXED:
-        return NamedSystem(checkpoint.system, _Fails())
-    return _factory(checkpoint, output_dir)
-
-
-def _forbidden_factory(checkpoint: Checkpoint, output_dir: Path) -> NamedSystem:
-    raise AssertionError("a dry run builds no system")
-
-
-def _recording(root: Path, stratum: str, index: int) -> FreshRecording:
-    """A short recording with a few eligible frames."""
-    t = np.arange(RATE * 12) / RATE
-    level = 0.05 + 0.1 * index + 0.2 * (np.floor(t / 3) % 3)
-    noise = 0.01 * np.random.default_rng(index).normal(size=t.size)
-    data = (level * np.sin(2 * np.pi * (200 + 40 * index) * t) + noise).astype("<f8").tobytes()
-    path = root / f"{stratum}-{index}.f64"
-    path.write_bytes(data)
-    canonical = CanonicalFile(path, hashlib.sha256(data).hexdigest(), t.size, "b" * 64, "c" * 64)
-    return FreshRecording(stratum, f"{stratum}-{index}", f"{stratum}-performer-{index}", canonical)
-
-
-def _loader(protocol: Protocol, root: Path) -> Any:
-    """A loader of two recordings per stratum and a two-disc noise bank."""
-    root.mkdir(parents=True, exist_ok=True)
-    recordings = tuple(
-        _recording(root, stratum, index)
-        for stratum in ("solo_piano", "chamber")
-        for index in (0, 1)
-    )
-    rng = np.random.default_rng(9)
-    noise = [[rng.normal(size=RATE) * 0.1], [rng.normal(size=RATE) * 0.3]]
-
-    def load(aalto_dir: Path) -> run.ScoringInputs:
-        return run.ScoringInputs(
-            protocol, recordings, noise, run.measured_frames(recordings, protocol)
-        )
-
-    return load
-
-
 def _main(tmp_path: Path, protocol: Protocol, *args: str, **kwargs: Any) -> int:
-    kwargs.setdefault("factory", _factory)
+    kwargs.setdefault("factory", gain_factory)
     return run.main(
         list(args),
-        load=_loader(protocol, tmp_path / "recordings"),
+        load=fake_loader(protocol, tmp_path / "recordings"),
         runs_root=tmp_path / "runs",
         now=lambda: STAMP,
         **kwargs,
@@ -123,7 +47,7 @@ class TestDryRun:
     def test_it_reports_the_counts_and_writes_nothing(
         self, protocol: Protocol, tmp_path: Path, capsys: pytest.CaptureFixture[str]
     ) -> None:
-        code = _main(tmp_path, protocol, "--dry-run", factory=_forbidden_factory)
+        code = _main(tmp_path, protocol, "--dry-run", factory=forbidden_factory)
 
         report = json.loads(capsys.readouterr().out)
         assert code == 0
@@ -159,12 +83,12 @@ class TestRun:
     def test_two_runs_on_the_same_inputs_write_the_same_bytes(
         self, protocol: Protocol, tmp_path: Path
     ) -> None:
-        load = _loader(protocol, tmp_path / "recordings")
+        load = fake_loader(protocol, tmp_path / "recordings")
         for stamp in (STAMP, STAMP.replace(second=4)):
             code = run.main(
                 [],
                 load=load,
-                factory=_factory,
+                factory=gain_factory,
                 runs_root=tmp_path / "runs",
                 now=lambda stamp=stamp: stamp,
             )
@@ -173,7 +97,7 @@ class TestRun:
         assert (first / run.RESULTS_NAME).read_bytes() == (second / run.RESULTS_NAME).read_bytes()
 
     def test_a_system_failure_writes_nothing(self, protocol: Protocol, tmp_path: Path) -> None:
-        assert _main(tmp_path, protocol, factory=_failing_factory) == 1
+        assert _main(tmp_path, protocol, factory=failing_factory) == 1
         assert not (tmp_path / "runs").exists() or not any((tmp_path / "runs").iterdir())
 
     def test_a_refused_input_writes_nothing(self, protocol: Protocol, tmp_path: Path) -> None:
@@ -181,7 +105,7 @@ class TestRun:
             raise ScoringInputError("the fresh manifest does not have the pinned digest")
 
         code = run.main(
-            [], load=refuse, factory=_factory, runs_root=tmp_path / "runs", now=lambda: STAMP
+            [], load=refuse, factory=gain_factory, runs_root=tmp_path / "runs", now=lambda: STAMP
         )
 
         assert code == 1
