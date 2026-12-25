@@ -228,14 +228,15 @@ def band_distance_from_magnitudes(
     offset: float,
     multiplier: float,
     last_bin: int,
+    first_bin: int = 0,
 ) -> float:
-    """The log-spectral distance over bins 0 to `last_bin` inclusive, from two magnitude spectra.
+    """The log-spectral distance over bins `first_bin` to `last_bin` inclusive, from two spectra.
 
     The operations match `benchmark.metrics.log_spectral_distance`: the offset is added, then the
     log is taken and scaled, the squared difference is averaged over the kept bins per frame and
     square-rooted, and the frames are averaged. Only the bins are different. Slicing to the kept
-    bins before the arithmetic leaves every kept value unchanged, so with `last_bin` at the top
-    bin the result equals the protocol's value exactly.
+    bins before the arithmetic leaves every kept value unchanged, so with `first_bin` at 0 and
+    `last_bin` at the top bin the result equals the protocol's value exactly.
 
     Args:
         clean_magnitude: The reference's magnitudes, shaped (frames, bins).
@@ -243,19 +244,25 @@ def band_distance_from_magnitudes(
         offset: The additive offset inside the log.
         multiplier: The decibel factor of the log operation.
         last_bin: The highest bin kept, inclusive.
+        first_bin: The lowest bin kept, inclusive.
 
     Returns:
         The mean over frames of the per-frame RMS difference, in decibels.
 
     Raises:
-        ValueError: If `last_bin` is not a bin of the spectra.
+        ValueError: If `last_bin` is not a bin of the spectra, or `first_bin` is not in 0 to
+            `last_bin`.
     """
     bins = clean_magnitude.shape[1]
     if not 0 <= last_bin < bins:
         logger.error("last_bin %d is not a bin of a %d-bin spectrum", last_bin, bins)
         raise ValueError(f"last_bin must be in [0, {bins}), got {last_bin}")
-    clean_db = multiplier * np.log10(clean_magnitude[:, : last_bin + 1] + offset)
-    estimate_db = multiplier * np.log10(estimate_magnitude[:, : last_bin + 1] + offset)
+    if not 0 <= first_bin <= last_bin:
+        logger.error("first_bin %d is not in 0 to last_bin %d", first_bin, last_bin)
+        raise ValueError(f"first_bin must be in [0, {last_bin}], got {first_bin}")
+    kept = slice(first_bin, last_bin + 1)
+    clean_db = multiplier * np.log10(clean_magnitude[:, kept] + offset)
+    estimate_db = multiplier * np.log10(estimate_magnitude[:, kept] + offset)
     per_frame = np.sqrt(np.mean((clean_db - estimate_db) ** 2, axis=1))
     return float(np.mean(per_frame))
 

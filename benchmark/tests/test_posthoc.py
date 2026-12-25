@@ -224,6 +224,60 @@ def test_a_last_bin_the_spectrum_does_not_have_is_refused(
         band_of((clean, estimate), 513)
 
 
+FIRST_BIN = 128
+
+
+def test_bins_below_the_first_bin_do_not_change_the_band(
+    spectra: tuple[np.ndarray, np.ndarray],
+) -> None:
+    """Changing only bins below the first bin leaves the value identical; the first bin moves it."""
+    clean, estimate = spectra
+
+    def band(changed: np.ndarray) -> float:
+        return band_distance_from_magnitudes(
+            clean, changed, offset=1e-8, multiplier=20.0, first_bin=FIRST_BIN, last_bin=255
+        )
+
+    below = estimate.copy()
+    below[:, :FIRST_BIN] *= 3.0
+    at_first = estimate.copy()
+    at_first[:, FIRST_BIN] *= 3.0
+    assert band(below) == band(estimate)
+    assert band(at_first) != band(estimate)
+
+
+def test_a_band_from_the_first_bin_equals_the_distance_of_the_sliced_spectra(
+    spectra: tuple[np.ndarray, np.ndarray],
+) -> None:
+    """Bins 128 to 255 give exactly the value of spectra cut to those bins and measured from 0."""
+    clean, estimate = spectra
+    # A gain that varies across bins, so that the kept bins differ from the others.
+    tilted = estimate * np.linspace(0.5, 2.0, 513)
+    banded = band_distance_from_magnitudes(
+        clean, tilted, offset=1e-8, multiplier=20.0, first_bin=FIRST_BIN, last_bin=255
+    )
+    sliced = band_distance_from_magnitudes(
+        clean[:, FIRST_BIN:256],
+        tilted[:, FIRST_BIN:256],
+        offset=1e-8,
+        multiplier=20.0,
+        last_bin=255 - FIRST_BIN,
+    )
+    assert banded == sliced
+
+
+@pytest.mark.parametrize("first_bin", [-1, 257])
+def test_a_first_bin_outside_zero_to_the_last_bin_is_refused(
+    spectra: tuple[np.ndarray, np.ndarray], first_bin: int
+) -> None:
+    """A negative first bin, or one past the last bin, is a programming error and raises."""
+    clean, estimate = spectra
+    with pytest.raises(ValueError, match="first_bin must be in"):
+        band_distance_from_magnitudes(
+            clean, estimate, offset=1e-8, multiplier=20.0, first_bin=first_bin, last_bin=256
+        )
+
+
 def test_silent_means_exactly_zero_in_every_sample() -> None:
     """All-zero output is silent. One sample that is merely tiny is not, so near-silence is kept."""
     assert is_silent(np.zeros(1000)) is True
