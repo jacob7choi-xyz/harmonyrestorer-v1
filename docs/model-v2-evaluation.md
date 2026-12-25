@@ -105,6 +105,51 @@ No clean-input figure, for v1 or for either arm, is produced or reported until t
 
 Each is a separate change with its own plan.
 
+> **Note:** Added on 2026-12-24: the three are in place. The `train.py` changes were merged in PR #70 (`f049fb5`), as the note of 2026-12-09 in `docs/model-v2-compute.md` records. The new walk was merged in PR #93 (`9d9483d`) and ran on 2026-12-24, writing `data/v2_fresh_walk/20261224T084649Z/fresh_manifest.json`. The scoring code was merged in PR #94 (`b99f5fb`). The two implementation notes below describe the walk and the scoring, and the result is under "Result".
+
 > **Note:** Implementation note, 2026-12-24. This records how the new walk was built and does not change the rules above. The walk is `benchmark/measurements/v2_fresh_walk.py`. Its values are frozen in `benchmark/manifests/v2_fresh_walk_spec.json`, whose SHA-256 is pinned in `benchmark/measurements/v2_fresh_walk_spec.py`: seed 20261209, 30 recordings per stratum, the v14 walk as the reference walk, and the digests of the v14 and v13 walks' protocol files, manifests and audit trails. The twelve reserve recordings count toward the 30, so each stratum needs 24 new admissions. The walk order is the seeded order over each stratum's whole universe, and an excluded candidate is skipped where it falls, with an audit line under `EXCLUDED_BY_PRIOR_WALK` and no fetch; the stored exclusion lists (96 `solo_piano`, 38 `chamber`) are derived again from both audit trails on every run, and a run whose derivation differs does not start. Every v14 admission enters the digest checks and the duplicate screen, and only the reserve admissions count toward the cluster cap. A completed run writes `fresh_manifest.json` under `data/v2_fresh_walk/<UTC start>/`, naming the specification's digest rather than the protocol's, so the systems stage's walk manifest reader refuses it. A flagged candidate halts the run for adjudication in `data/v2_fresh_walk_adjudications.json`.
 
 > **Note:** Scoring implementation note, 2026-12-24. This records how the scoring was built and does not change the rules above. The scoring is `benchmark/measurements/v2_fresh_scoring_run.py`, with its inputs in `v2_fresh_scoring_inputs.py`, the per-frame scoring in `v2_fresh_scoring.py` and the rule in `v2_fresh_scoring_rule.py`. It reads the fresh partition only from the fresh walk's `fresh_manifest.json` with its SHA-256 pinned in code, and only canonical files inside the fresh run or the v14 walk's run. The three systems are pinned by path and SHA-256: v1's served checkpoint and the two selected checkpoints this document's selection rule chose, and a checkpoint whose generator keys differ in any way from the generator's is refused. The noise is the 58 validation and 929 training discs of the frozen split. Each frame's generator is seeded with 20261209, the recording's canonical digest, the frame's index and a code for the noise, so that a later descriptive noise draws its own stream. One excerpt is drawn per frame and scaled to each SNR, every system restores the same written mixture, and the mixture is scored once. This document does not say what a system failure on a frame means for the rule; the scoring treats any failure, or an output that conditioning refuses, as stopping the run, and nothing is written, so every system is always compared on the same frames. The bootstrap uses this document's seed, 20261209, not protocol v14's. A run writes `scores.json` under `data/v2_fresh_scoring/<UTC start>/`; restored audio stays in a temporary directory that is removed when the run ends. A dry run on 2026-12-24 checked every input and reported 60 recordings (10 `solo_piano` and 15 `chamber` performer clusters), 2,394 measured frames and 28,728 engine calls. When this note was written, no system had been run on any fresh recording.
+
+## Result
+
+The scoring ran on 2026-12-24 on main `b99f5fb` (the merge of the scoring code) and wrote `data/v2_fresh_scoring/20261225T011255Z/scores.json` (not tracked; SHA-256 `70f772de856fba0659139ebaf2fdde55ed8b116d9a20ef52f64bb2791600ff01`). It ran on the author's machine on MPS with torch 2.14.1, scored all 60 recordings of the fresh partition on 2,394 frames, and took 274 s of wall-clock time. Before it, a scratch script, not committed to the repository, scored one demo recording (Scherzo no. 2, Op. 31; development data) twice in one process on the same machine, and the two passes gave the same value for every frame, SNR and system, compared at full float precision. That shows repeatability on this machine only.
+
+Neither arm counts as better than v1 under the rule above. Both arms meet the first two conditions in both strata. Both meet the third in `chamber` and miss it in `solo_piano`, where the interval of the LSD difference lies entirely above zero.
+
+| Arm | Stratum | Performer clusters | SI-SNR improvement difference (dB) | LSD difference | Verdict |
+|---|---|---|---|---|---|
+| `mixed` | `chamber` | 15 | 7.41 (6.35 to 8.54) | -0.097 (-0.197 to 0.017) | better |
+| `mixed` | `solo_piano` | 10 | 5.98 (5.79 to 6.19) | 0.208 (0.160 to 0.266) | not better |
+| `synthetic` | `chamber` | 15 | 6.38 (5.39 to 7.51) | -0.068 (-0.321 to 0.221) | better |
+| `synthetic` | `solo_piano` | 10 | 5.12 (4.93 to 5.32) | 1.629 (1.436 to 1.797) | not better |
+
+Each difference is the arm minus v1, as a mean over the stratum's 30 recordings, with its 95% cluster bootstrap interval in parentheses.
+
+Each system's means over each stratum's recordings are descriptive and decide nothing. Each mixture here is the clean frame at training level with Aalto noise added, without the benchmark degradation's low-pass and saturation, so v1's figures are not directly comparable with the README's benchmark results, as the Phase 0 result notes for its own figures.
+
+| Stratum | System | SI-SNR improvement (dB) | Output LSD |
+|---|---|---|---|
+| `solo_piano` | v1 | 0.76 | 20.807 |
+| `solo_piano` | `synthetic` | 5.88 | 22.437 |
+| `solo_piano` | `mixed` | 6.75 | 21.015 |
+| `chamber` | v1 | -0.87 | 14.353 |
+| `chamber` | `synthetic` | 5.50 | 14.286 |
+| `chamber` | `mixed` | 6.53 | 14.257 |
+
+Per recording, each arm's mean SI-SNR improvement is higher than v1's on all 30 recordings of each stratum. In `solo_piano`, each arm's mean LSD is higher than v1's on all 30 recordings, by 0.955 to 2.342 for `synthetic` and by 0.039 to 0.497 for `mixed`. In `chamber`, it is higher on 14 of 30 recordings for `synthetic` and on 10 of 30 for `mixed`.
+
+This document does not say what follows when no arm counts as better than v1, so the next step is decided separately. The result does not change which model is served: v1's checkpoint stays pinned, and serving a retrained model would need a new release and a new pinned digest, as `docs/model-v2-compute.md` states (ADR 007, ADR 008).
+
+The result leaves these open:
+
+- Why each arm's LSD is higher than v1's in `solo_piano`. The LSD was not examined per frequency band or per SNR, and no output of the scoring was listened to; the outputs were removed when the run ended.
+- Every comparison under "Reported, but not deciding anything". None of them has been measured as that section describes it; the demo recording scored for the repeatability check is not that comparison, and its values are not reported.
+- The listening study, which does not yet include model v2.
+
+### Limits
+
+- `solo_piano` has 10 performer clusters, twice the minimum of 5; its intervals describe resampling over those 10 performers.
+- The mixtures add old surface noise to clean recordings rather than using real 78 rpm transfers, as in Phase 0, so they lack the recording character of acoustic-era transfers.
+- One noise set (the 987 Aalto discs) and four SNRs were measured.
+- Two measures were used, SI-SNR improvement and LSD. Neither was checked against listening here.
