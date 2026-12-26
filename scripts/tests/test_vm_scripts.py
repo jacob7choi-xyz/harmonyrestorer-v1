@@ -28,7 +28,15 @@ echo "gcloud $*" >> "$STUB_LOG"
 args=("$@")
 last="${args[${#args[@]}-1]}"
 case " $* " in
-  *" storage cat "*) cat "$STUB_BUCKET/${last#gs://*/}" ;;
+  *" storage cat "*)
+    object="$STUB_BUCKET/${last#gs://*/}"
+    [ "${STUB_CHUNKED:-}" = 1 ] || { cat "$object"; exit; }
+    size=$(($(wc -c < "$object"))) i=0
+    while [ $((i * 1024)) -lt "$size" ]; do
+      dd if="$object" bs=1024 skip="$i" count=1 2> /dev/null
+      sleep 0.01
+      i=$((i + 1))
+    done ;;
   *" storage cp "*)
     src="${args[${#args[@]}-2]}"
     if [[ "$src" == gs://* ]]; then cp "$STUB_BUCKET/${src#gs://*/}" "$last"; exit 0; fi
@@ -340,6 +348,21 @@ class TestFetchPairs:
         assert (pairs / "mixed" / "training" / "clean" / "f.wav").read_text() == "mixed training"
         assert (pairs / "run.json").exists() and (pairs / "files.sha256").exists()
         assert not (tmp_path / "pairs_v2_2.partial").exists()
+        assert result.stdout.count("matches its recorded sha256") == 4
+
+    def test_a_tar_streamed_in_pieces_is_checked_and_extracted(self, tmp_path: Path) -> None:
+        """A download can reach the pipe in pieces, after tar has stopped reading.
+
+        bsdtar stops at the end-of-archive marker and leaves the padding after it unread. The
+        stand-in sends each tar in 1 KiB pieces, so that padding arrives after tar has exited.
+        """
+        env = {**_stubs(tmp_path), **_pair_tars(tmp_path), "STUB_CHUNKED": "1"}
+
+        result = _run("fetch_pairs.sh", ["proj", "bkt"], env, tmp_path)
+
+        assert result.returncode == 0, result.stderr
+        pairs = tmp_path / "pairs_v2_2"
+        assert (pairs / "mixed" / "training" / "clean" / "f.wav").read_text() == "mixed training"
         assert result.stdout.count("matches its recorded sha256") == 4
 
     def test_a_tar_that_does_not_match_its_hash_leaves_no_pairs(self, tmp_path: Path) -> None:
