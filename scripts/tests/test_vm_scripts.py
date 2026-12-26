@@ -381,11 +381,14 @@ class TestFetchPairs:
         """tar can fail on a stream whose hash matches, a full disk for one; the fetch stops.
 
         A tar cut short before it was hashed stands in for that failure: its hash matches,
-        so tar is the only check that can refuse it.
+        so tar is the only check that can refuse it. The cut falls inside a member's data,
+        because GNU tar extracted a tar cut just after its last member's data with no error.
         """
         env = {**_stubs(tmp_path), **_pair_tars(tmp_path)}
         first = tmp_path / "bucket" / "pairs" / "synthetic_validation.tar"
-        first.write_bytes(first.read_bytes()[:1600])
+        with tarfile.open(first) as archive:
+            member = archive.getmember("synthetic/validation/clean/f.wav")
+        first.write_bytes(first.read_bytes()[: member.offset_data + member.size // 2])
         hashes = Path(env["HR_TAR_HASHES"])
         digest = hashlib.sha256(first.read_bytes()).hexdigest()
         hashes.write_text(re.sub(r"^[0-9a-f]{64}", digest, hashes.read_text(), count=1))
