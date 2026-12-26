@@ -328,7 +328,7 @@ def _pair_tars(tmp_path: Path, extra: str | None = None) -> dict[str, str]:
 
 
 class TestFetchPairs:
-    """fetch_pairs.sh gives the pairs their name only after every tar matched its hash."""
+    """fetch_pairs.sh gives the pairs their name only after every tar matched and extracted."""
 
     def test_every_tar_is_checked_and_extracted_into_place(self, tmp_path: Path) -> None:
         env = {**_stubs(tmp_path), **_pair_tars(tmp_path)}
@@ -352,6 +352,26 @@ class TestFetchPairs:
 
         assert result.returncode == 1
         assert "expected " + "0" * 64 in result.stderr
+        assert not (tmp_path / "pairs_v2_2").exists()
+
+    def test_a_tar_that_does_not_extract_stops_the_fetch(self, tmp_path: Path) -> None:
+        """tar can fail on a stream whose hash matches, a full disk for one; the fetch stops.
+
+        A tar cut short before it was hashed stands in for that failure: its hash matches,
+        so tar is the only check that can refuse it.
+        """
+        env = {**_stubs(tmp_path), **_pair_tars(tmp_path)}
+        first = tmp_path / "bucket" / "pairs" / "synthetic_validation.tar"
+        first.write_bytes(first.read_bytes()[:1600])
+        hashes = Path(env["HR_TAR_HASHES"])
+        digest = hashlib.sha256(first.read_bytes()).hexdigest()
+        hashes.write_text(re.sub(r"^[0-9a-f]{64}", digest, hashes.read_text(), count=1))
+
+        result = _run("fetch_pairs.sh", ["proj", "bkt"], env, tmp_path)
+
+        assert result.returncode != 0
+        assert "tar:" in result.stderr
+        assert "matches its recorded sha256" not in result.stdout
         assert not (tmp_path / "pairs_v2_2").exists()
 
     def test_macos_metadata_in_a_tar_leaves_no_pairs(self, tmp_path: Path) -> None:
