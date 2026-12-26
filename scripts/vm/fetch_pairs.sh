@@ -22,6 +22,15 @@ fail() { echo "fetch_pairs: $*" >&2; exit 1; }
 sha256_of() {
   if command -v sha256sum > /dev/null; then sha256sum; else shasum -a 256; fi | cut -d' ' -f1
 }
+# bsdtar stops reading at the end-of-archive marker and leaves the padding after it unread.
+# Reading the rest keeps tee from writing into a closed pipe, which pipefail turns into a
+# failed fetch, and tar's own status is the one returned.
+extract() {
+  local status=0
+  tar -x -C "$PARTIAL" -f - || status=$?
+  cat > /dev/null
+  return "$status"
+}
 
 [ ! -e "$DEST" ] || fail "$DEST exists; refusing to replace it"
 [ ! -e "$PARTIAL" ] || fail "$PARTIAL exists from an earlier attempt; remove it first"
@@ -41,7 +50,7 @@ while read -r expected tarball; do
   hasher=$!
   echo "fetching $tarball"
   gcloud --project "$PROJECT" storage cat "gs://$BUCKET/pairs/$tarball" \
-    | tee "$work/stream" | tar -x -C "$PARTIAL" -f -
+    | tee "$work/stream" | extract
   wait "$hasher"
   rm -f "$work/stream"
   actual="$(cat "$work/actual")"
