@@ -147,6 +147,8 @@ The result leaves these open:
 - Every comparison under "Reported, but not deciding anything". None of them has been measured as that section describes it; the demo recording scored for the repeatability check is not that comparison, and its values are not reported.
 - The listening study, which does not yet include model v2.
 
+> **Note:** Added on 2026-12-25. After this section was written, a post-hoc, descriptive analysis examined the first open item per frequency band and per SNR, without listening: `docs/model-v2-lsd-bands.md`, "What the run found". The open items above are left as they were written, and nothing else in this section changes.
+
 ### Limits
 
 - `solo_piano` has 10 performer clusters, twice the minimum of 5; its intervals describe resampling over those 10 performers.
