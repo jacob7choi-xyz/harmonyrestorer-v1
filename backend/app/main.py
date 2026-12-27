@@ -64,6 +64,9 @@ async def _cleanup_loop(app: FastAPI) -> None:
             # Read on each pass, so the loop always uses the store the app has now
             await job_manager.cleanup_expired(app.state.job_store, app.state.file_store)
         except Exception:
+            # Fail-open on purpose: a failed pass loses nothing, since the next pass finds the
+            # same expired jobs again, while an uncaught exception would end this task and stop
+            # cleanup until the process restarts. Cancellation is not an Exception.
             logger.exception("Error during job cleanup")
 
 
