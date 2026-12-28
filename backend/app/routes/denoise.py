@@ -252,7 +252,7 @@ def _require_magic(content: bytes, file_ext: str) -> None:
         )
 
 
-def _acquire_admission(client_ip: str) -> None:
+def _acquire_admission() -> None:
     """Take the inference slot, or refuse with 503 when it is busy.
 
     Fail-fast admission before any application-owned artifact exists. Inference runs
@@ -261,7 +261,9 @@ def _acquire_admission(client_ip: str) -> None:
     may already have occurred before the handler ran).
     """
     if not admission.try_acquire():
-        logger.warning("Inference capacity busy; rejecting upload from %s", client_ip or "unknown")
+        # The client address is not logged: it can identify a person, and the rate limiter
+        # already counts requests per client
+        logger.warning("Inference capacity busy; rejecting upload")
         raise HTTPException(
             status_code=503,
             detail="Server is busy processing another file. Try again shortly.",
@@ -404,7 +406,7 @@ async def _run_admitted(
     Returns:
         The job store, the new job's ID, and its inference task.
     """
-    _acquire_admission(upload.client_ip)
+    _acquire_admission()
     job_id = str(uuid.uuid4())
     # Engines read only the decoded WAV, never the upload as received
     input_path = settings.upload_dir / f"{job_id}.wav"
