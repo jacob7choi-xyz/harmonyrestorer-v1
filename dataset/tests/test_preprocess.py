@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 
 import numpy as np
+import pytest
 import soundfile as sf
 
 from dataset.preprocess import (
@@ -301,3 +303,24 @@ class TestPreprocessDirectory:
         total = preprocess_directory(input_dir, output_dir)
 
         assert total == 0
+
+    def test_a_failed_fsync_leaves_no_frame_and_no_temporary_file(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A frame takes its name only after its data reached the disk."""
+        input_dir = tmp_path / "raw"
+        output_dir = tmp_path / "frames"
+        input_dir.mkdir()
+        sr = 16000
+        frame_len = 1600
+        _write_wav(input_dir / "track.wav", _sine_wave(sr=sr, duration=frame_len * 2 / sr), sr=sr)
+
+        def failing_fsync(fd: int) -> None:
+            raise OSError("disk full")
+
+        monkeypatch.setattr(os, "fsync", failing_fsync)
+
+        with pytest.raises(OSError, match="disk full"):
+            preprocess_directory(input_dir, output_dir, target_sr=sr, frame_len=frame_len)
+
+        assert list(output_dir.iterdir()) == []
