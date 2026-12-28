@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import os
 from pathlib import Path
 
@@ -101,6 +102,56 @@ class TestLoadAndResample:
 
         result = load_and_resample(bad_path, target_sr=16000)
         assert result is None
+
+    @pytest.mark.parametrize("extension", [".wav", ".flac", ".mp3", ".ogg", ".m4a", ".aac"])
+    @pytest.mark.parametrize(
+        "kind", ["not audio", "empty", "directory", "no permission", "missing"]
+    )
+    def test_each_kind_of_unreadable_file_is_skipped(
+        self, tmp_path: Path, kind: str, extension: str, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """Every kind of unreadable file measured for the narrowed catch is still skipped.
+
+        librosa falls back from soundfile to audioread, so the error depends on the extension
+        and the platform's decoders; each extension takes a different route.
+        """
+        path = tmp_path / f"bad{extension}"
+        if kind == "not audio":
+            path.write_bytes(b"not an audio file at all " * 40)
+        elif kind == "empty":
+            path.write_bytes(b"")
+        elif kind == "directory":
+            path.mkdir()
+        elif kind == "no permission":
+            path.write_bytes(b"x" * 100)
+            path.chmod(0)
+
+        try:
+            with caplog.at_level(logging.WARNING, logger="dataset.preprocess"):
+                result = load_and_resample(path, target_sr=16000)
+        finally:
+            if path.is_file():
+                path.chmod(0o644)
+
+        assert result is None
+        assert any("Failed to load" in r.getMessage() for r in caplog.records)
+
+    def test_an_error_other_than_a_bad_file_is_not_hidden(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """An error unrelated to the file propagates instead of skipping the file.
+
+        librosa.load can raise MemoryError while it allocates the samples; here it is faked.
+        """
+        wav_path = _write_wav(tmp_path / "ok.wav", _sine_wave(sr=16000, duration=0.5))
+
+        def load_out_of_memory(path: Path, sr: int, mono: bool) -> None:
+            raise MemoryError
+
+        monkeypatch.setattr("dataset.preprocess.librosa.load", load_out_of_memory)
+
+        with pytest.raises(MemoryError):
+            load_and_resample(wav_path, target_sr=16000)
 
     def test_output_is_float32(self, tmp_path: Path) -> None:
         """Test that the returned audio array has float32 dtype."""
