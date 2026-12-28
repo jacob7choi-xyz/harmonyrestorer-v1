@@ -25,10 +25,11 @@ import argparse
 import json
 import logging
 import os
-import tempfile
 from pathlib import Path
 
 import internetarchive as ia
+
+from benchmark.atomic_write import write_atomically
 
 logger = logging.getLogger(__name__)
 
@@ -131,6 +132,9 @@ def download_item(
             # Move from IA's nested structure to flat output
             ia_path = output_dir / "_tmp_ia" / identifier / filename
             if ia_path.exists():
+                # The library writes the file itself, so it is fsynced here before it is named
+                with ia_path.open("rb") as written:
+                    os.fsync(written.fileno())
                 ia_path.replace(output_path)
                 downloaded += 1
             else:
@@ -320,19 +324,8 @@ def acquire_from_manifest(
 
         try:
             logger.info("Downloading: %s", filename)
-            tmp_fd, tmp_path = tempfile.mkstemp(
-                prefix=f".{Path(filename).stem}.",
-                suffix=f"{Path(filename).suffix}.tmp",
-                dir=output_dir,
-            )
-            os.close(tmp_fd)
-            try:
-                with urllib.request.urlopen(url, timeout=120) as resp, open(tmp_path, "wb") as f:
-                    f.write(resp.read())
-                Path(tmp_path).replace(output_path)
-            except BaseException:  # broad: catches Ctrl+C so temp file is removed before re-raising
-                Path(tmp_path).unlink(missing_ok=True)
-                raise
+            with urllib.request.urlopen(url, timeout=120) as resp:
+                write_atomically(output_path, resp.read())
             downloaded += 1
         except (urllib.error.URLError, OSError) as e:
             logger.error("Download failed: %s: %s", url, e)

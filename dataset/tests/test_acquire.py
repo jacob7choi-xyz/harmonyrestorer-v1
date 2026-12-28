@@ -1,12 +1,16 @@
-"""Tests for dataset.acquire manifest downloader."""
+"""Tests for dataset.acquire: Internet Archive and manifest downloads."""
 
 from __future__ import annotations
 
 import json
+import logging
+import os
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
-from dataset.acquire import acquire_from_manifest
+import pytest
+
+from dataset.acquire import acquire_from_manifest, download_item
 
 
 def _make_manifest(tmp_path: Path, entries: list) -> Path:
@@ -23,6 +27,44 @@ def _fake_urlopen(content: bytes = b"audio data") -> MagicMock:
     resp.__enter__ = lambda s: s
     resp.__exit__ = MagicMock(return_value=False)
     return MagicMock(return_value=resp)
+
+
+def _failing_fsync(fd: int) -> None:
+    raise OSError("disk full")
+
+
+class _FakeItem:
+    """Stands in for an internetarchive Item holding one FLAC file."""
+
+    def __init__(self) -> None:
+        self.files = [{"name": "song.flac"}]
+        self.metadata: dict[str, str] = {}
+
+    def download(self, files: list[str], destdir: str, **kwargs: object) -> None:
+        """Write each named file where the library puts it: destdir/identifier/name."""
+        for name in files:
+            target = Path(destdir) / "item" / name
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(b"audio data")
+
+
+class TestDownloadItem:
+    """Tests for download_item."""
+
+    def test_a_failed_fsync_leaves_no_file_under_its_name(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """A downloaded file is moved to its name only after its data reached the disk."""
+        output_dir = tmp_path / "output"
+        monkeypatch.setattr("dataset.acquire.ia.get_item", lambda identifier: _FakeItem())
+        monkeypatch.setattr(os, "fsync", _failing_fsync)
+
+        with caplog.at_level(logging.ERROR):
+            count = download_item("item", output_dir)
+
+        assert count == 0
+        assert list(output_dir.iterdir()) == []
+        assert any("Download failed" in r.getMessage() for r in caplog.records)
 
 
 class TestAcquireFromManifest:
@@ -161,3 +203,21 @@ class TestAcquireFromManifest:
         mock_open.assert_not_called()
         assert count == 1
         assert existing.read_bytes() == b"original content"
+
+    def test_a_failed_fsync_leaves_no_file_and_no_temporary_file(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """A downloaded file takes its name only after its data reached the disk."""
+        manifest = _make_manifest(
+            tmp_path, [{"url": "https://example.com/song.wav", "filename": "song.wav"}]
+        )
+        output_dir = tmp_path / "output"
+        output_dir.mkdir()
+        monkeypatch.setattr(os, "fsync", _failing_fsync)
+
+        with patch("urllib.request.urlopen", _fake_urlopen()), caplog.at_level(logging.ERROR):
+            count = acquire_from_manifest(manifest, output_dir)
+
+        assert count == 0
+        assert list(output_dir.iterdir()) == []
+        assert any("Download failed" in r.getMessage() for r in caplog.records)
