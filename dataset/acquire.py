@@ -71,7 +71,10 @@ def download_item(
 
     try:
         item = ia.get_item(identifier)
-    except Exception as e:  # internetarchive does not expose a stable exception hierarchy; broad catch is intentional
+    # internetarchive raises requests' errors, and requests.RequestException is an OSError:
+    # HTTPError, JSONDecodeError and ProxyError were measured here, and HTTPError and
+    # ChunkedEncodingError from a download (internetarchive 5.11.1, requests 2.34.2)
+    except OSError as e:
         logger.error("Failed to fetch item %s: %s", identifier, e)
         return 0
 
@@ -140,7 +143,7 @@ def download_item(
             else:
                 logger.warning("Expected file not found after download: %s", ia_path)
 
-        except Exception as e:  # internetarchive does not expose a stable exception hierarchy; broad catch is intentional
+        except OSError as e:  # requests' errors, as for get_item above, and the fsync or move
             logger.error("Download failed for %s: %s", filename, e)
             if output_path.exists():
                 output_path.unlink()
@@ -180,7 +183,7 @@ def search_and_download(
 
     try:
         search_iter = ia.search_items(query)
-    except Exception as e:  # internetarchive does not expose a stable exception hierarchy; broad catch is intentional
+    except OSError as e:  # requests' errors; measured, the first request comes when iterating
         logger.error("Search failed: %s", e)
         return 0
 
