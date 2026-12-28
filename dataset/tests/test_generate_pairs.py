@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import logging
+import os
 from dataclasses import fields
 from pathlib import Path
 
@@ -227,3 +229,49 @@ class TestGeneratePairs:
             assert mtimes_before[name] == mtimes_after[name], (
                 f"Clean file {name} was rewritten on second run"
             )
+
+    def test_a_failed_fsync_leaves_no_pair_behind(
+        self, clean_dir: Path, output_dir: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """No output file takes its name before its data reached the disk."""
+
+        def failing_fsync(fd: int) -> None:
+            raise OSError("disk full")
+
+        monkeypatch.setattr(os, "fsync", failing_fsync)
+
+        with pytest.raises(OSError, match="disk full"):
+            generate_pairs(clean_dir, output_dir, variants_per_frame=1, base_seed=42)
+
+        for side in ("clean", "noisy", "metadata"):
+            assert list((output_dir / side).iterdir()) == []
+
+    def test_a_failed_metadata_write_also_removes_its_noisy_file(
+        self,
+        clean_dir: Path,
+        output_dir: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        """A noisy file is kept only with the metadata that records how it was made.
+
+        The first frame writes its clean copy, then its noisy file, then its metadata, so the
+        third fsync is the metadata's.
+        """
+        real_fsync = os.fsync
+        calls: list[int] = []
+
+        def fsync_failing_third(fd: int) -> None:
+            calls.append(fd)
+            if len(calls) == 3:
+                raise OSError("disk full")
+            real_fsync(fd)
+
+        monkeypatch.setattr(os, "fsync", fsync_failing_third)
+
+        with caplog.at_level(logging.ERROR), pytest.raises(OSError, match="disk full"):
+            generate_pairs(clean_dir, output_dir, variants_per_frame=1, base_seed=42)
+
+        assert list((output_dir / "noisy").iterdir()) == []
+        assert list((output_dir / "metadata").iterdir()) == []
+        assert any("Failed to write metadata" in r.getMessage() for r in caplog.records)
