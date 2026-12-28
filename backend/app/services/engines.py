@@ -12,11 +12,10 @@ from app.services.opgan_denoiser import OpGANDenoiserService
 
 logger = logging.getLogger(__name__)
 
-# Header allowance per WAV file, as in the fixed output cap this replaces
+# Header allowance per WAV file
 _WAV_HEADER_BYTES = 1024
 
-# OpGAN: the intermediate and the final 16 kHz mono 16-bit WAV, the allowance
-# reserved before engines declared their own.
+# OpGAN: the intermediate and the final 16 kHz mono 16-bit WAV.
 _OPGAN_FILES = 2
 _OPGAN_FILE_BYTES_PER_S = 16_000 * 1 * 2
 
@@ -25,9 +24,9 @@ _OPGAN_FILE_BYTES_PER_S = 16_000 * 1 * 2
 # this model uses). This figure was derived for its pydub writer, which per stem also
 # writes an int16 staging file and an ffmpeg output file to the system temp directory:
 # the first stem, the second stem, and both staging files present at once, 81,056,990
-# bytes measured on one 65.65 s PCM_32 input. The service now uses the soundfile
-# writer, which writes no staging files and peaked at 46,318,168 bytes on the same
-# input, so this figure is kept as a conservative bound.
+# bytes measured on one 65.65 s PCM_32 input. The service uses the soundfile writer,
+# which writes no staging files and peaked at 46,318,168 bytes on the same input, so
+# this figure is a conservative bound.
 _UVR_STEM_BYTES_PER_S = 44_100 * 2 * 4
 _UVR_STAGING_BYTES_PER_S = 44_100 * 2 * 2
 _UVR_STEM_SIZED_FILES = 3
