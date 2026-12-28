@@ -21,7 +21,7 @@ from pathlib import Path
 
 import numpy as np
 import soundfile as sf
-from pesq import pesq
+from pesq import PesqError, pesq
 from pystoi import stoi
 
 from benchmark.atomic_write import write_atomically
@@ -29,6 +29,12 @@ from benchmark.atomic_write import write_atomically
 logger = logging.getLogger(__name__)
 
 _EXPECTED_SR = 16_000
+
+# What evaluate_pair raised for a pair that cannot be scored (measured with real files): a
+# restored file that is corrupt or missing (soundfile's error); one at another sample rate,
+# silent, empty or holding a NaN (ValueError, from the checks here or the code they call);
+# and one shorter than a quarter second (PESQ's BufferTooShortError, a PesqError)
+_BAD_PAIR_ERRORS = (sf.SoundFileError, ValueError, PesqError)
 
 
 def compute_sdr(clean: np.ndarray, restored: np.ndarray) -> float:
@@ -183,7 +189,7 @@ def evaluate_directory(
             scores = evaluate_pair(clean_path, restored_path)
             scores["file"] = restored_path.name
             results.append(scores)
-        except Exception as e:
+        except _BAD_PAIR_ERRORS as e:
             logger.error("Failed to evaluate %s: %s", restored_path.name, e)
             skipped += 1
 
