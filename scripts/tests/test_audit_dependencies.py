@@ -52,9 +52,8 @@ class TestParsePinned:
     )
     def test_every_unsupported_representation_is_rejected(self, tmp_path: Path, line: str) -> None:
         """Skipping a line it cannot parse would shrink the expected population before
-        the comparison meant to prove that population was covered. An earlier version
-        did exactly that, and a test asserted the behaviour, which is how a fail-open
-        becomes policy."""
+        the comparison meant to prove that population was covered, and a test asserting
+        that skip would turn a fail-open into policy."""
         path = write(tmp_path / "r.txt", f"numpy==2.3.5\n{line}\n")
         with pytest.raises(ValueError, match="unsupported dependency representation"):
             audit.parse_pinned(path)

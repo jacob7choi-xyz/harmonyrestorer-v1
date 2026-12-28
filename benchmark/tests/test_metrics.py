@@ -204,10 +204,10 @@ class TestSiSnr:
     def test_a_constant_reference_is_invalid_whatever_its_value(self, value: float) -> None:
         """Protocol v3, and the values matter.
 
-        A first draft tested for exactly zero energy after centring, which rejected 0.5
-        and 0.25 while scoring 0.1, 0.3, 0.7, and 1/3 at 0.0 dB, because whether a
-        constant array centres to exactly zero depends on whether its value is
-        representable in binary. The rule is constancy, which is exact for all of them.
+        A test for exactly zero energy after centring would reject 0.5 and 0.25 while
+        scoring 0.1, 0.3, 0.7, and 1/3 at 0.0 dB, because whether a constant array centres
+        to exactly zero depends on whether its value is representable in binary. The rule is
+        constancy, which is exact for all of them.
         """
         constant = np.full(1000, value)
         with pytest.raises(metrics.MetricInputError, match="reference is constant"):
@@ -251,8 +251,7 @@ class TestSiSnr:
 
     def test_a_single_sample_reference_falls_under_the_same_rule(self) -> None:
         """One sample is trivially all-equal, so it is constant and the same rule rejects
-        it. An earlier version excluded it with a size check, which bought nothing and
-        split one condition across two branches."""
+        it, with no separate size check splitting one condition across two branches."""
         with pytest.raises(metrics.MetricInputError, match="reference is constant"):
             metrics.si_snr(np.array([0.5]), np.array([0.7]), SISNR)
 

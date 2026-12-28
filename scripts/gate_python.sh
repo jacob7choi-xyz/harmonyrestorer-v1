@@ -95,11 +95,10 @@ run "security (bandit)" "${UV_RUN[@]}" bandit -r backend/app/ ops/ -x ops/kill_s
 #   runtime artifact identity   torch==X.Y.Z+cpu
 #   advisory lookup identity    torch==X.Y.Z
 #
-# The two are not interchangeable, and treating them as one caused a real defect: an
-# earlier version rewrote the requirement and let pip-audit resolve it, which on Linux
-# pulled the CUDA dependency closure of generic PyPI torch and audited a distribution
-# that is not deployed. The audit now runs with --disable-pip so nothing is resolved and
-# the mapping only affects which advisory record is consulted.
+# The two are not interchangeable. Rewriting the requirement and letting pip-audit resolve
+# it pulled, on Linux, the CUDA dependency closure of generic PyPI torch, so a distribution
+# that is not deployed was audited. The audit runs with --disable-pip so nothing is resolved
+# and the mapping only affects which advisory record is consulted.
 #
 # Closed to torch alone. Any other package arriving with a local version identifier
 # stays unmapped, is not represented in the report, and trips the coverage assertion,

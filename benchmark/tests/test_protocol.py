@@ -1138,10 +1138,9 @@ class TestResourceBoundsGuardTheRightAllocation:
         with pytest.raises(ProtocolValueError, match="does not bound the process"):
             _load_from_path(path)
 
-    def test_the_superseded_two_decoded_bound_no_longer_certifies(self, tmp_path: Path) -> None:
-        """The exact configuration the previous draft accepted: 512 MiB and 1.5 GiB against a
-        4 GiB budget, which `source + 2 * decoded` passes at 3.50 GiB and `source + 3 *
-        decoded` refuses at 5.00 GiB."""
+    def test_a_two_decoded_bound_does_not_certify(self, tmp_path: Path) -> None:
+        """512 MiB and 1.5 GiB against a 4 GiB budget, which `source + 2 * decoded` would pass
+        at 3.50 GiB and `source + 3 * decoded` refuses at 5.00 GiB."""
         path = variant(
             tmp_path,
             lambda d: d["canonicalisation"]["decode"].update(
@@ -1398,9 +1397,9 @@ class TestSourceOutcomeAttribution:
         assert "SOURCE_HASH_MISMATCH" in outcomes.abort_reasons
 
     def test_no_reason_code_asserts_more_than_a_decoder_error_proves(self) -> None:
-        """An earlier draft used MALFORMED_OR_TRUNCATED_AUDIO. A rejection can also come
-        from an unusual but valid encoding feature or a decoder limitation, and it can come
-        from our own retrieval having damaged the bytes."""
+        """No code such as MALFORMED_OR_TRUNCATED_AUDIO. A rejection can also come from an
+        unusual but valid encoding feature or a decoder limitation, and it can come from our
+        own retrieval having damaged the bytes."""
         reasons = load_protocol().source_outcomes.ineligible_reasons
         for overclaim in ("MALFORMED", "TRUNCATED", "CORRUPT"):
             assert not any(overclaim in reason for reason in reasons), reason_hint(reasons)
@@ -1425,9 +1424,9 @@ class TestSourceOutcomeAttribution:
             _load_from_path(path)
 
     def test_the_attribution_token_claims_no_more_than_the_note_beside_it(self) -> None:
-        """An earlier draft read `source_owned`, while its own note said the finding is about
-        the locally acquired artifact. A closed field that overstates its note is worse than
-        prose, because tools quote the field and not the note."""
+        """Not `source_owned`: the note says the finding is about the locally acquired
+        artifact. A closed field that overstates its note is worse than prose, because tools
+        quote the field and not the note."""
         rule = load_protocol().source_outcomes.attribution_rule
         assert "source_owned" not in rule
         assert "local_artifact" in rule
@@ -1583,9 +1582,9 @@ class TestSourceOutcomeAttribution:
             _load_from_path(path)
 
     def test_supplemental_reasons_are_only_those_actually_established(self, tmp_path: Path) -> None:
-        """An earlier draft promised every other applicable reason. For a source rejected
-        from fstat and never inspected, whether its subtype or duration would also have
-        failed is unknowable without doing the work the exclusion exists to avoid."""
+        """Not every other applicable reason. For a source rejected from fstat and never
+        inspected, whether its subtype or duration would also have failed is unknowable
+        without doing the work the exclusion exists to avoid."""
         path = variant(
             tmp_path,
             lambda d: d["source_outcomes"].update({"supplemental_reasons": "all_applicable"}),
