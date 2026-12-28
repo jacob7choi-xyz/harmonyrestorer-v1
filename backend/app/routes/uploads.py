@@ -44,10 +44,6 @@ _starting: set[str] = set()
 _T = TypeVar("_T")
 
 
-class UploadChangedError(Exception):
-    """The fetched object does not start with the bytes checked before admission."""
-
-
 def _grants(request: Request) -> UploadGrants:
     """The configured upload grants adapter; 404 when grants are off."""
     grants: UploadGrants | None = request.app.state.upload_grants
@@ -120,8 +116,14 @@ async def _checked_upload(grants: UploadGrants, upload_id: str, client_ip: str) 
         finally:
             await run_in_threadpool(grants.delete, upload_id)
         with open(raw_path, "rb") as handle:
-            if handle.read(len(header)) != header:
-                raise UploadChangedError(f"Upload {upload_id} changed after it was checked")
+            changed = handle.read(len(header)) != header
+        if changed:
+            # Posted again to the same grant after the header was read
+            logger.info("Rejected upload %s: changed after it was checked", upload_id)
+            raise HTTPException(
+                status_code=409,
+                detail="Upload changed after it was checked. Upload the file again.",
+            )
 
     return _Upload(
         client_ip=client_ip,
