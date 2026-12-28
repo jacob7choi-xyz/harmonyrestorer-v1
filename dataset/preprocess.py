@@ -16,6 +16,7 @@ import io
 import logging
 from pathlib import Path
 
+import audioread
 import librosa
 import numpy as np
 import soundfile as sf
@@ -28,6 +29,18 @@ _SUPPORTED_EXTENSIONS = {".wav", ".flac", ".mp3", ".ogg", ".m4a", ".aac"}
 
 # Minimum RMS energy to keep a frame (skip silence)
 _MIN_RMS = 0.01
+
+# What librosa.load raised for a file that is not audio, empty, a directory, unreadable or
+# missing (librosa 0.11.0 on macOS). It tries soundfile, then audioread, so the type depends on
+# the backend that gave up last: audioread's DecodeError when none decodes it, EOFError from its
+# raw reader on an empty file, OSError when the file cannot be opened. A .flac of random bytes
+# was decoded with a sample rate of 0, and resampling then raised ZeroDivisionError.
+_UNREADABLE_FILE_ERRORS = (
+    audioread.DecodeError,
+    EOFError,
+    OSError,
+    ZeroDivisionError,
+)
 
 
 def load_and_resample(
@@ -48,7 +61,7 @@ def load_and_resample(
         # via ffmpeg/audioread (unlike soundfile which only supports
         # libsndfile formats)
         audio, _sr = librosa.load(path, sr=target_sr, mono=True)
-    except Exception as e:
+    except _UNREADABLE_FILE_ERRORS as e:
         logger.warning("Failed to load %s: %s", path.name, e)
         return None
 
