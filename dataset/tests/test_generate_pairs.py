@@ -191,6 +191,25 @@ class TestGeneratePairs:
         assert count == 0
         assert any("Failed to read" in msg for msg in caplog.messages)
 
+    def test_an_error_other_than_a_bad_file_stops_the_run(
+        self, clean_dir: Path, output_dir: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Only a file soundfile cannot read is skipped; any other error is not hidden.
+
+        sf.read can raise MemoryError while it allocates the samples; here it is faked.
+        """
+
+        def read_out_of_memory(path: Path, dtype: str) -> None:
+            raise MemoryError
+
+        monkeypatch.setattr("dataset.generate_pairs.sf.read", read_out_of_memory)
+
+        with pytest.raises(MemoryError):
+            generate_pairs(clean_dir, output_dir, variants_per_frame=1, base_seed=0)
+
+        for side in ("clean", "noisy", "metadata"):
+            assert list((output_dir / side).iterdir()) == []
+
     def test_returns_correct_pair_count(self, clean_dir: Path, output_dir: Path) -> None:
         """Verify the return value matches frames * variants_per_frame."""
         variants = 4
