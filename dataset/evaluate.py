@@ -17,14 +17,14 @@ import argparse
 import json
 import logging
 import math
-import os
-import tempfile
 from pathlib import Path
 
 import numpy as np
 import soundfile as sf
 from pesq import pesq
 from pystoi import stoi
+
+from benchmark.atomic_write import write_atomically
 
 logger = logging.getLogger(__name__)
 
@@ -270,17 +270,7 @@ def main() -> None:
 
     if args.output:
         args.output.parent.mkdir(parents=True, exist_ok=True)
-        tmp_fd, tmp_path = tempfile.mkstemp(
-            prefix=f".{args.output.stem}.", suffix=".json.tmp", dir=args.output.parent
-        )
-        os.close(tmp_fd)
-        try:
-            with open(tmp_path, "w") as f:
-                json.dump(results, f, indent=2)
-            Path(tmp_path).replace(args.output)
-        except BaseException:  # broad: catches Ctrl+C so temp file is removed before re-raising
-            Path(tmp_path).unlink(missing_ok=True)
-            raise
+        write_atomically(args.output, json.dumps(results, indent=2).encode())
         logger.info("Saved metrics to %s", args.output)
 
 
