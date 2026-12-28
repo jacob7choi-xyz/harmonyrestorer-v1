@@ -294,6 +294,7 @@ class _Upload:
         header: The upload's first bytes, at least enough for demuxer_for.
         size: The upload's size in bytes.
         write_raw: Writes the upload, as received, to the given path and fsyncs it.
+            It may refuse the upload with its own HTTPException, which is passed on.
         reservation_size: Upload bytes to reserve in the artifact budget, if not *size*;
             an upload read from storage reserves the cap (ADR 011, decision 3).
     """
@@ -341,6 +342,8 @@ async def _save_and_decode(
         # The server could not decode, which is not the uploader's fault
         logger.error("Decoder unavailable for upload %s: %s", job_id, exc, exc_info=True)
         raise HTTPException(status_code=500, detail="Upload processing failed") from exc
+    except HTTPException:
+        raise
     except Exception as err:
         logger.exception("Failed to save upload %s", job_id)
         raise HTTPException(status_code=500, detail="Failed to save file") from err
