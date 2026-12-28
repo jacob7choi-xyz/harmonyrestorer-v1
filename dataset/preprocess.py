@@ -12,14 +12,15 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import io
 import logging
-import os
-import tempfile
 from pathlib import Path
 
 import librosa
 import numpy as np
 import soundfile as sf
+
+from benchmark.atomic_write import write_atomically
 
 logger = logging.getLogger(__name__)
 
@@ -158,17 +159,9 @@ def preprocess_directory(
         # Save each frame as a separate .wav file
         stem = file_path.stem
         for i, frame in enumerate(frames):
-            frame_path = output_dir / f"{stem}__frame_{i:04d}.wav"
-            tmp_fd, tmp_path = tempfile.mkstemp(
-                prefix=f".{stem}_frame_{i:04d}.", suffix=".wav.tmp", dir=output_dir
-            )
-            os.close(tmp_fd)
-            try:
-                sf.write(tmp_path, frame, sr, format="WAV", subtype="FLOAT")
-                Path(tmp_path).replace(frame_path)
-            except BaseException:  # broad: catches Ctrl+C so temp file is removed before re-raising
-                Path(tmp_path).unlink(missing_ok=True)
-                raise
+            buffer = io.BytesIO()
+            sf.write(buffer, frame, sr, format="WAV", subtype="FLOAT")
+            write_atomically(output_dir / f"{stem}__frame_{i:04d}.wav", buffer.getbuffer())
 
         total_frames += len(frames)
         logger.info(

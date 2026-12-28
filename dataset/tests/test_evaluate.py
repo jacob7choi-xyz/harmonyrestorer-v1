@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import math
+import os
+import sys
 from pathlib import Path
 
 import numpy as np
 import pytest
 import soundfile as sf
 
+from dataset import evaluate as evaluate_module
 from dataset.evaluate import (
     compute_pesq,
     compute_sdr,
@@ -429,3 +432,30 @@ class TestEvaluateDirectory:
         assert summary["skipped"] == 0
         # SDR should be high since we only added small noise
         assert summary["sdr_mean"] > 20.0
+
+
+class TestMain:
+    """Tests for the command-line entry point."""
+
+    def test_a_failed_fsync_leaves_no_metrics_file_and_no_temporary_file(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The metrics file takes its name only after its data reached the disk."""
+        output = tmp_path / "metrics" / "metrics.json"
+        monkeypatch.setattr(
+            sys, "argv", ["evaluate", "--restored", "r", "--clean", "c", "--output", str(output)]
+        )
+        monkeypatch.setattr(
+            evaluate_module, "evaluate_directory", lambda restored, clean: {"summary": {}}
+        )
+        monkeypatch.setattr(evaluate_module, "_print_summary", lambda summary: None)
+
+        def failing_fsync(fd: int) -> None:
+            raise OSError("disk full")
+
+        monkeypatch.setattr(os, "fsync", failing_fsync)
+
+        with pytest.raises(OSError, match="disk full"):
+            evaluate_module.main()
+
+        assert list(output.parent.iterdir()) == []

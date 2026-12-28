@@ -12,17 +12,25 @@ from __future__ import annotations
 
 import argparse
 import dataclasses
+import io
 import json
 import logging
-import os
-import tempfile
 from pathlib import Path
 
+import numpy as np
 import soundfile as sf
 
+from benchmark.atomic_write import write_atomically
 from dataset.noise import random_degradation
 
 logger = logging.getLogger(__name__)
+
+
+def _write_wav(path: Path, audio: np.ndarray, sr: int) -> None:
+    """Write *audio* as a float WAV through a temporary file that is fsynced before it is named."""
+    buffer = io.BytesIO()
+    sf.write(buffer, audio, sr, format="WAV", subtype="FLOAT")
+    write_atomically(path, buffer.getbuffer())
 
 
 def generate_pairs(
@@ -100,16 +108,7 @@ def generate_pairs(
         # Copy clean frame to output
         clean_dest = clean_out / clean_path.name
         if not clean_dest.exists():
-            tmp_fd, tmp_path = tempfile.mkstemp(
-                prefix=f".{clean_path.stem}.", suffix=".wav.tmp", dir=clean_out
-            )
-            os.close(tmp_fd)
-            try:
-                sf.write(tmp_path, clean_audio, sr, format="WAV", subtype="FLOAT")
-                Path(tmp_path).replace(clean_dest)
-            except BaseException:  # broad: catches Ctrl+C so temp file is removed before re-raising
-                Path(tmp_path).unlink(missing_ok=True)
-                raise
+            _write_wav(clean_dest, clean_audio, sr)
 
         # Generate noisy variants
         for v in range(variants_per_frame):
@@ -126,16 +125,7 @@ def generate_pairs(
             noisy_path = noisy_out / f"{variant_name}.wav"
             meta_path = meta_out / f"{variant_name}.json"
 
-            tmp_fd, tmp_path = tempfile.mkstemp(
-                prefix=f".{variant_name}.", suffix=".wav.tmp", dir=noisy_out
-            )
-            os.close(tmp_fd)
-            try:
-                sf.write(tmp_path, noisy_audio, sr, format="WAV", subtype="FLOAT")
-                Path(tmp_path).replace(noisy_path)
-            except BaseException:  # broad: catches Ctrl+C so temp file is removed before re-raising
-                Path(tmp_path).unlink(missing_ok=True)
-                raise
+            _write_wav(noisy_path, noisy_audio, sr)
 
             # Save degradation params for reproducibility
             meta = {
@@ -144,16 +134,9 @@ def generate_pairs(
                 "seed": variant_seed,
                 "params": dataclasses.asdict(params),
             }
-            tmp_fd, tmp_path = tempfile.mkstemp(
-                prefix=f".{variant_name}.", suffix=".json.tmp", dir=meta_out
-            )
-            os.close(tmp_fd)
             try:
-                with open(tmp_path, "w") as f:
-                    json.dump(meta, f, indent=2)
-                Path(tmp_path).replace(meta_path)
+                write_atomically(meta_path, json.dumps(meta, indent=2).encode())
             except OSError as e:
-                Path(tmp_path).unlink(missing_ok=True)
                 noisy_path.unlink(missing_ok=True)
                 logger.error("Failed to write metadata for %s: %s", variant_name, e)
                 raise
