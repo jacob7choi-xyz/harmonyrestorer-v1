@@ -90,7 +90,7 @@ def generate_pairs(
     for clean_path in clean_files:
         try:
             clean_audio, file_sr = sf.read(clean_path, dtype="float32")
-        except Exception as e:
+        except sf.SoundFileError as e:
             logger.warning("Failed to read %s: %s", clean_path.name, e)
             continue
 
