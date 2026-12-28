@@ -9,8 +9,9 @@ from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import pytest
+import requests
 
-from dataset.acquire import acquire_from_manifest, download_item
+from dataset.acquire import acquire_from_manifest, download_item, search_and_download
 
 
 def _make_manifest(tmp_path: Path, entries: list) -> Path:
@@ -36,12 +37,15 @@ def _failing_fsync(fd: int) -> None:
 class _FakeItem:
     """Stands in for an internetarchive Item holding one FLAC file."""
 
-    def __init__(self) -> None:
+    def __init__(self, download_error: BaseException | None = None) -> None:
         self.files = [{"name": "song.flac"}]
         self.metadata: dict[str, str] = {}
+        self._download_error = download_error
 
     def download(self, files: list[str], destdir: str, **kwargs: object) -> None:
         """Write each named file where the library puts it: destdir/identifier/name."""
+        if self._download_error is not None:
+            raise self._download_error
         for name in files:
             target = Path(destdir) / "item" / name
             target.parent.mkdir(parents=True, exist_ok=True)
@@ -65,6 +69,77 @@ class TestDownloadItem:
         assert count == 0
         assert list(output_dir.iterdir()) == []
         assert any("Download failed" in r.getMessage() for r in caplog.records)
+
+    def test_a_network_error_fetching_the_item_is_logged_and_skipped(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """The library raised HTTPError for a 500 from the metadata API."""
+
+        def server_error(identifier: str) -> None:
+            raise requests.exceptions.HTTPError("500 Server Error")
+
+        monkeypatch.setattr("dataset.acquire.ia.get_item", server_error)
+
+        with caplog.at_level(logging.ERROR):
+            count = download_item("item", tmp_path / "output")
+
+        assert count == 0
+        assert any("Failed to fetch item" in r.getMessage() for r in caplog.records)
+
+    def test_an_error_other_than_a_network_error_fetching_the_item_is_not_hidden(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """MemoryError stands in for an error unrelated to the network; here it is faked."""
+
+        def out_of_memory(identifier: str) -> None:
+            raise MemoryError
+
+        monkeypatch.setattr("dataset.acquire.ia.get_item", out_of_memory)
+
+        with pytest.raises(MemoryError):
+            download_item("item", tmp_path / "output")
+
+    def test_a_network_error_during_a_download_is_logged_and_skipped(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """The library raised ChunkedEncodingError for a download cut short."""
+        output_dir = tmp_path / "output"
+        cut_short = requests.exceptions.ChunkedEncodingError("Connection broken")
+        monkeypatch.setattr("dataset.acquire.ia.get_item", lambda identifier: _FakeItem(cut_short))
+
+        with caplog.at_level(logging.ERROR):
+            count = download_item("item", output_dir)
+
+        assert count == 0
+        assert list(output_dir.iterdir()) == []
+        assert any("Download failed" in r.getMessage() for r in caplog.records)
+
+    def test_an_error_other_than_a_network_error_during_a_download_is_not_hidden(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """MemoryError stands in for an error unrelated to the network; here it is faked."""
+        item = _FakeItem(MemoryError())
+        monkeypatch.setattr("dataset.acquire.ia.get_item", lambda identifier: item)
+
+        with pytest.raises(MemoryError):
+            download_item("item", tmp_path / "output")
+
+
+class TestSearchAndDownload:
+    """Tests for search_and_download."""
+
+    def test_an_error_other_than_a_network_error_starting_the_search_is_not_hidden(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """MemoryError stands in for an error unrelated to the network; here it is faked."""
+
+        def out_of_memory(query: str) -> None:
+            raise MemoryError
+
+        monkeypatch.setattr("dataset.acquire.ia.search_items", out_of_memory)
+
+        with pytest.raises(MemoryError):
+            search_and_download("q", tmp_path / "output")
 
 
 class TestAcquireFromManifest:
