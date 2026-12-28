@@ -2,12 +2,11 @@
 
 Every constraint protocol v4 states about a record has a test here that constructs the
 record it forbids and asserts the construction fails. A constraint stated in a config and
-never exercised is documentation, which is the defect this benchmark has spent its whole
-rebuild removing.
+never exercised is only documentation.
 
-The bypass tests matter most. An earlier draft put the rules in a `create` classmethod and
-left the generated constructor public, so a record with the wrong terminating stage, a
-duplicated supplemental reason, and a fabricated digest constructed without complaint. A
+The bypass tests matter most. With the rules in a `create` classmethod and the generated
+constructor left public, a record with the wrong terminating stage, a duplicated
+supplemental reason, and a fabricated digest would construct without complaint. A
 validating factory beside a public constructor is a convention, not a boundary.
 """
 
@@ -107,7 +106,7 @@ def outcome(
 
 
 class TestThereIsNoUnvalidatedConstructionPath:
-    """The finding that sent the first draft back: a factory is not a boundary."""
+    """A factory is not a boundary."""
 
     def test_derived_fields_cannot_be_supplied_at_all(self) -> None:
         """Not merely checked. A caller that cannot pass a stage cannot pass a wrong one."""
@@ -153,9 +152,9 @@ class TestThereIsNoUnvalidatedConstructionPath:
             guarded(*values)
         assert cls.__dataclass_params__.init is False  # type: ignore[attr-defined]
 
-    def test_the_previously_accepted_invalid_record_is_now_refused(self, small_identity) -> None:
-        """The exact record the first draft constructed: wrong stage, duplicated
-        supplemental, fabricated digest, diagnostic with no decoder rejection."""
+    def test_a_record_with_every_violation_at_once_is_refused(self, small_identity) -> None:
+        """Wrong stage, duplicated supplemental, fabricated digest, and a diagnostic with no
+        decoder rejection, all passed to the constructor at once."""
         with pytest.raises((SourceOutcomeError, TypeError)):
             SourceIneligibleOutcome(  # type: ignore[call-arg]
                 logical_source_id="x",
@@ -237,8 +236,8 @@ class TestContractAgreesWithTheProtocol:
         """Run in a fresh interpreter with the config path pointed at a file that does not
         exist. If the module loaded the protocol at import, the import would raise.
 
-        A first draft did this by deleting the module from `sys.modules` in-process, which
-        left a second copy behind and made a later test patch the wrong one.
+        A fresh interpreter, because deleting the module from `sys.modules` in-process would
+        leave a second copy behind and make a later test patch the wrong one.
         """
         script = textwrap.dedent(
             """
@@ -452,8 +451,8 @@ class TestConditionalEvidenceIsRequiredBothWays:
             )
 
     def test_metadata_missing_after_inspection_succeeded_is_rejected(self, small_identity) -> None:
-        """A record that knows less than its own stage implies. The first draft accepted
-        this, because it only enforced the forbidding direction."""
+        """A record that knows less than its own stage implies. Enforcing only the forbidding
+        direction would accept it."""
         with pytest.raises(SourceOutcomeError, match="observed_metadata must be present"):
             outcome(small_identity, observed_metadata=None)
 
@@ -472,12 +471,11 @@ class TestConditionalEvidenceIsRequiredBothWays:
 
 
 class TestDiagnosticsAreSanitisedNotInspected:
-    """An earlier draft accepted arbitrary text and rejected it for containing a slash.
+    """Accepting arbitrary text and rejecting it for containing a slash would not sanitise.
 
-    That is a validator wearing a sanitiser's clothes, and it was wrong both ways: it
-    refused `unsupported subtype PCM_24/32` while accepting a Windows path, a bare
-    filename, a username, and an embedded newline. Safety is now constructed rather than
-    inferred.
+    That is a validator wearing a sanitiser's clothes, and it is wrong both ways: it refuses
+    `unsupported subtype PCM_24/32` while accepting a Windows path, a bare filename, a
+    username, and an embedded newline. Safety is constructed rather than inferred.
     """
 
     @pytest.mark.parametrize(
@@ -584,8 +582,8 @@ class TestObservedMetadataIsTyped:
     """A mapping of scalars was too weak, and `bool` is an `int` in Python."""
 
     def test_a_bool_channel_count_is_rejected(self) -> None:
-        """`isinstance(True, int)` is true, so a channel count of `True` was recorded as
-        one channel. This project has been bitten by bool-as-int before."""
+        """`isinstance(True, int)` is true, so a channel count of `True` would be recorded
+        as one channel."""
         with pytest.raises(SourceOutcomeError, match="must be a plain integer"):
             ObservedSourceMetadata(
                 container="FLAC",
