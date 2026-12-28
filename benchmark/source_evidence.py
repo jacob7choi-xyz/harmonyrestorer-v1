@@ -6,9 +6,9 @@ reason is. `source_outcome` builds records out of these, and `source_outcome_con
 checks both against the frozen protocol. The dependency runs one way only.
 
 `SourceOutcomeError` lives here rather than in `source_outcome` because it is raised by the
-lowest layer and the higher ones re-raise it. The name predates the split and is kept
-deliberately: renaming it would change the exception a caller catches, which is a behaviour
-change and not this commit's business.
+lowest layer and the higher ones re-raise it. It keeps the outcome model's name although it
+lives here, deliberately: renaming it would change the exception a caller catches, which is a
+behaviour change.
 
 These types may take frozen protocol sections as arguments, and never load the protocol
 themselves. Importing this module must not depend on library versions, filesystem state, or
@@ -83,10 +83,9 @@ class IdentityMethod(StrEnum):
 class DiagnosticCategory(StrEnum):
     """Which operation the decoder refused.
 
-    Always available, because the code knows which call it made. An earlier draft required
-    a native message on every decoder rejection, justified by three fixtures under one
-    libsndfile build. That proves availability in those cases, not universality: a
-    different build, a wrapper-raised error, or an externally killed decode can carry
+    Always available, because the code knows which call it made. A native message is not:
+    three fixtures under one libsndfile build show it in those cases, not in every case, and
+    a different build, a wrapper-raised error, or an externally killed decode can carry
     nothing. The category never has to be invented.
     """
 
@@ -143,12 +142,11 @@ def sanitise_decoder_diagnostic(
     The message is published only if it matches the allowlist exactly. Anything else
     yields the category alone, which is truthful and leaks nothing.
 
-    A draft of this also redacted the known source path and bounded the result in bytes.
-    Both were unreachable and were removed rather than kept as reassurance: every allowlist
-    entry is a fixed string with no variable part, so nothing that matches can carry a path
-    or exceed a length, and substituting a path could only ever turn a match into a
-    non-match. If the allowlist is ever widened to admit variable content, both controls
-    have to come back with it, and the mutation sweep will say so by surviving.
+    There is no path redaction and no length bound, because neither could be reached: every
+    allowlist entry is a fixed string with no variable part, so nothing that matches can
+    carry a path or exceed a length, and substituting a path could only ever turn a match
+    into a non-match. If the allowlist is ever widened to admit variable content, both
+    controls are needed, and the mutation sweep will say so by surviving.
 
     Args:
         raw_message: The native decoder text. The caller keeps it for the run log; it does
@@ -169,8 +167,8 @@ class ObservedSourceMetadata:
 
     A generic mapping of scalars was too weak: `bool` is an `int` in Python, so a channel
     count of `True` passed, and NaN, infinity, a blank string, and a ten-thousand character
-    value all passed with it. This project has already been bitten by bool-as-int once.
-    Typed fields also stop two implementations publishing different metadata keys.
+    value all passed with it. Typed fields also stop two implementations publishing different
+    metadata keys.
 
     Per-field validity is not enough on its own. `duration_seconds` and
     `projected_decoded_bytes` both follow from the other fields and are therefore derived,

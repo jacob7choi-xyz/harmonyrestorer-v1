@@ -16,10 +16,9 @@
    the same draws. The input baseline (v13) is summarised from the same draws too, with no
    paired effect, because it is not a system.
 
-Until this change the code drew recordings, while protocol v12 and v13 state performer clusters.
-Recordings by one performer share instrument, room and engineer, so drawing recordings treats
-dependent recordings as independent and makes the interval too narrow. The cluster draw follows
-the protocol.
+Protocol v12 and v13 state performer clusters, and the draw follows them. Recordings by one
+performer share instrument, room and engineer, so drawing recordings would treat dependent
+recordings as independent and make the interval too narrow.
 
 The three primary metrics are summarised together and in protocol order, because the protocol
 reports all three or none.

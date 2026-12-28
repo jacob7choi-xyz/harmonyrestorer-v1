@@ -291,14 +291,15 @@ _STAGE_CHECKS = (
 )
 
 # Identity acquisition is evidence collection, not eligibility adjudication, and is
-# deliberately absent from the stage order. Placing it there produced a contradiction: an
-# oversized artifact terminates at local_file_check, so the derived unevaluated set named
-# the identity stage, while the same record carried a digest only that stage could produce.
-# Names for how the digest was established, and nothing else. An earlier draft named the
-# first for hashing, inspecting, and decoding one buffer, which is the canonicalisation
-# byte-path contract rather than an identity method, and it overstated the record: a source
-# rejected at inspection or on its subtype is never decoded. What ran is already carried by
-# the terminating evaluation stage and the unevaluated suffix.
+# deliberately absent from the stage order. Placing it there would produce a contradiction:
+# an oversized artifact terminates at local_file_check, so the derived unevaluated set would
+# name the identity stage, while the same record carried a digest only that stage could
+# produce.
+# Names for how the digest was established, and nothing else. A name for hashing, inspecting,
+# and decoding one buffer would describe the canonicalisation byte-path contract rather than
+# an identity method, and it would overstate the record: a source rejected at inspection or
+# on its subtype is never decoded. What ran is already carried by the terminating evaluation
+# stage and the unevaluated suffix.
 _IDENTITY_METHOD_VALUES = (
     "bounded_single_buffer_sha256",
     "bounded_streaming_sha256",
@@ -1929,8 +1930,8 @@ def _validate_source_domain(source: SourceValidation, decode: Decode, resample: 
     # frames*channels*8 for one or more channels, and the canonical waveform is never larger
     # than the downmix, since min_sample_rate equals the target rate. So the worst set alive at
     # once is bounded by max_source_bytes + 3 * max_decoded_bytes, for every admitted channel
-    # count. An earlier draft used 2 * max_decoded_bytes, which silently assumed two channels:
-    # at one channel the downmix equals the decoded array instead of halving it.
+    # count. 2 * max_decoded_bytes would assume two channels: at one channel the downmix
+    # equals the decoded array instead of halving it.
     # Checked as a relationship between frozen bounds rather than per source: a source any
     # conforming implementation could process must not be ruled ineligible because this machine
     # was small, since capacity is ours and not a property of the source.

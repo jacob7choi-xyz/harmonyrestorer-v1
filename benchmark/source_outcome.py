@@ -7,12 +7,11 @@ vocabularies so that a harness failure is not merely discouraged from becoming a
 verdict but has no spelling as one, and these types carry that separation into the type
 system: neither can be constructed with the other's reason.
 
-There is one construction path per type and it validates. A first draft put the rules in a
-`create` classmethod and left the generated constructor public, which made the rules a
-convention rather than a boundary: a record with the wrong terminating stage, a duplicated
-supplemental reason, and a fabricated digest constructed without complaint. Both types
-declare `init=False` and define their own `__init__`, so there is no unvalidated path and no
-way to supply a derived field at all.
+There is one construction path per type and it validates. Rules in a `create` classmethod
+beside a public generated constructor would be a convention rather than a boundary: a record
+with the wrong terminating stage, a duplicated supplemental reason, and a fabricated digest
+would construct without complaint. Both types declare `init=False` and define their own
+`__init__`, so there is no unvalidated path and no way to supply a derived field at all.
 
 Everything correlated is derived rather than accepted. The terminating stage follows from
 the primary reason and the unevaluated stages follow from the terminating stage. A caller
