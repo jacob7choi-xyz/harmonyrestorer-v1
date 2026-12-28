@@ -434,6 +434,65 @@ class TestEvaluateDirectory:
         assert summary["sdr_mean"] > 20.0
 
 
+def _bad_restored(kind: str, path: Path, signal: np.ndarray) -> None:
+    """Write a restored file of the given kind, each one measured to make evaluate_pair raise."""
+    if kind == "corrupt":
+        path.write_bytes(b"not audio")
+    elif kind == "44.1 kHz":
+        sf.write(path, signal, 44_100, subtype="FLOAT")
+    elif kind == "silent":
+        sf.write(path, np.zeros_like(signal), _SR, subtype="FLOAT")
+    elif kind == "empty":
+        sf.write(path, np.zeros(0, dtype=np.float32), _SR, subtype="FLOAT")
+    elif kind == "100 samples":
+        sf.write(path, signal[:100], _SR, subtype="FLOAT")
+    elif kind == "NaN":
+        sf.write(path, np.where(np.arange(len(signal)) == 5, np.nan, signal), _SR, subtype="FLOAT")
+
+
+class TestEvaluateDirectoryFailures:
+    """Which errors from evaluate_pair skip a file, and which stop the run."""
+
+    @pytest.mark.parametrize(
+        "kind", ["corrupt", "44.1 kHz", "silent", "empty", "100 samples", "NaN"]
+    )
+    def test_each_kind_of_bad_pair_is_skipped(self, tmp_path: Path, kind: str) -> None:
+        """Each kind raises a different type: soundfile's, ValueError, or PESQ's own error."""
+        clean_dir = tmp_path / "clean"
+        restored_dir = tmp_path / "restored"
+        clean_dir.mkdir()
+        restored_dir.mkdir()
+        signal = _sine()
+        _write_wav(clean_dir / "good.wav", signal)
+        _write_wav(restored_dir / "good.wav", signal)
+        clean = signal[:100] if kind == "100 samples" else signal
+        sf.write(clean_dir / "bad.wav", clean, _SR, subtype="FLOAT")
+        _bad_restored(kind, restored_dir / "bad.wav", signal)
+
+        summary = evaluate_directory(restored_dir, clean_dir)["summary"]
+
+        assert (summary["count"], summary["skipped"]) == (1, 1)
+
+    def test_an_error_other_than_a_bad_pair_stops_the_run(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """MemoryError stands in for an error unrelated to the files; here it is faked."""
+        clean_dir = tmp_path / "clean"
+        restored_dir = tmp_path / "restored"
+        clean_dir.mkdir()
+        restored_dir.mkdir()
+        _write_wav(clean_dir / "a.wav", _sine())
+        _write_wav(restored_dir / "a.wav", _sine())
+
+        def out_of_memory(clean_path: Path, restored_path: Path) -> None:
+            raise MemoryError
+
+        monkeypatch.setattr(evaluate_module, "evaluate_pair", out_of_memory)
+
+        with pytest.raises(MemoryError):
+            evaluate_directory(restored_dir, clean_dir)
+
+
 class TestMain:
     """Tests for the command-line entry point."""
 
