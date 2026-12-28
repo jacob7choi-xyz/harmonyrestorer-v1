@@ -1,13 +1,17 @@
 """Tests for what the application logs and loads at startup."""
 
+import asyncio
 import logging
 import os
 import subprocess
 import sys
 from pathlib import Path
+from unittest.mock import AsyncMock
 
 import pytest
-from app.main import app
+from app.config import settings
+from app.main import _cleanup_loop, app
+from app.services.jobs import job_manager
 from fastapi.testclient import TestClient
 
 
@@ -28,6 +32,23 @@ def test_startup_logs_an_error_when_ffmpeg_is_missing(
         pass
     errors = [r for r in caplog.records if r.levelno == logging.ERROR]
     assert any("ffmpeg" in r.getMessage() for r in errors)
+
+
+async def test_a_failed_cleanup_pass_is_logged_and_the_loop_goes_on(
+    caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """One failed pass is logged at ERROR and the next pass still runs; cancelling stops it."""
+    monkeypatch.setattr(settings, "cleanup_interval_seconds", 0)
+    passes = AsyncMock(side_effect=[RuntimeError("store unreachable"), 0, asyncio.CancelledError])
+    monkeypatch.setattr(job_manager, "cleanup_expired", passes)
+
+    with caplog.at_level(logging.ERROR, logger="app.main"), pytest.raises(asyncio.CancelledError):
+        await _cleanup_loop(app)
+
+    assert passes.await_count == 3
+    errors = [r for r in caplog.records if r.levelno == logging.ERROR]
+    assert [r.getMessage() for r in errors] == ["Error during job cleanup"]
+    assert errors[0].exc_info is not None and isinstance(errors[0].exc_info[1], RuntimeError)
 
 
 def test_importing_the_app_does_not_load_the_uvr_package(tmp_path: Path) -> None:
