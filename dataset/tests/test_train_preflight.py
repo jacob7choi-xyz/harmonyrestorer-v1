@@ -97,7 +97,7 @@ class TestResume:
     def test_a_missing_resume_file_is_refused_before_any_directory_is_made(
         self, tmp_path: Path
     ) -> None:
-        """A missing file used to be skipped, starting a new run from scratch."""
+        """A missing file is refused, so it cannot start a new run from scratch."""
         pairs = _pairs(tmp_path / "pairs")
         run = tmp_path / "run"
 
@@ -119,7 +119,7 @@ class TestResume:
     def test_a_checkpoint_at_the_target_epoch_is_refused_and_nothing_is_written(
         self, tmp_path: Path
     ) -> None:
-        """Resuming with no epochs left used to log an error and exit 0."""
+        """Resuming with no epochs left is an error, raised before anything is written."""
         pairs = _pairs(tmp_path / "pairs")
         old = _checkpoint_at(tmp_path / "old" / "epoch_0003.pt", epoch=3)
         run = tmp_path / "run"
