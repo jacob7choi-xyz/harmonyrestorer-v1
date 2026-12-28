@@ -13,16 +13,18 @@ router = APIRouter(tags=["health"])
 
 
 @router.get("/")
-async def root() -> dict:
-    """API root endpoint."""
-    return {
+async def root(request: Request) -> dict:
+    """API root endpoint; names the docs path only while the app serves the docs."""
+    info: dict = {
         "platform": "HarmonyRestorer v1",
         "version": "1.0.0",
         "description": "AI-powered audio denoising",
         "status": "ready",
-        "docs": "/api/docs",
         "supported_formats": sorted(settings.supported_formats),
     }
+    if request.app.docs_url is not None:
+        info["docs"] = request.app.docs_url
+    return info
 
 
 @router.get("/health", response_model=None)

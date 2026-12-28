@@ -40,6 +40,21 @@ def test_root_returns_platform_info(client) -> None:
     assert ".wav" in data["supported_formats"]
 
 
+def test_root_names_no_docs_path_while_the_docs_are_off(client: TestClient) -> None:
+    """The docs are off unless ENABLE_DOCS is set, so / must not point at a path that 404s."""
+    assert app.docs_url is None
+
+    assert "docs" not in client.get("/").json()
+
+
+def test_root_names_the_docs_path_the_app_serves(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(app, "docs_url", "/api/docs")
+
+    assert client.get("/").json()["docs"] == "/api/docs"
+
+
 def test_health_reports_real_checks(matching_checkpoint: Path, client: TestClient) -> None:
     r = client.get("/health")
     assert r.status_code == 200
