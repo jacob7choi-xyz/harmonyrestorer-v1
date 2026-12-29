@@ -246,6 +246,33 @@ def test_an_object_larger_than_declared_is_refused_and_deleted(  # type: ignore[
     assert _job_counts() == {}
 
 
+def test_an_upload_changed_after_its_check_is_409_and_deleted(  # type: ignore[no-untyped-def]
+    client, grants: FakeUploadGrants, mock_denoiser, monkeypatch
+) -> None:
+    from app.routes import denoise as denoise_module
+
+    upload_id = str(uuid.uuid4())
+    grants.put(upload_id, SMALL_WAV)
+
+    def replaced(upload_id: str, destination: Path, max_bytes: int) -> None:
+        # The object was posted again to the same grant after the header was read
+        destination.write_bytes(b"\x00" * len(SMALL_WAV))
+
+    monkeypatch.setattr(grants, "fetch", replaced)
+    files_before = set(settings.upload_dir.iterdir())
+
+    r = _start(client, upload_id)
+
+    assert r.status_code == 409
+    assert r.json()["detail"] == "Upload changed after it was checked. Upload the file again."
+    assert grants.deleted == [upload_id]
+    assert _job_counts() == {}
+    assert set(settings.upload_dir.iterdir()) == files_before
+    mock_denoiser.denoise.assert_not_called()
+    assert denoise_module.admission.try_acquire() is True
+    denoise_module.admission.release()
+
+
 def test_a_start_already_in_progress_is_409(client, grants: FakeUploadGrants) -> None:  # type: ignore[no-untyped-def]
     from app.routes import uploads as uploads_module
 
