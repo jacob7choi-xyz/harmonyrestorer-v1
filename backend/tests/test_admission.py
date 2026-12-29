@@ -1,6 +1,7 @@
 """Tests for inference admission control, lifecycle-task slot ownership, and job status."""
 
 import asyncio
+import logging
 import threading
 from pathlib import Path
 from unittest.mock import MagicMock
@@ -13,6 +14,7 @@ from app.services.admission import InferenceAdmission
 from app.services.file_store import FileStore, LocalFileStore
 from app.services.job_store import JobStore, build_job_store
 from app.services.jobs import job_manager
+from fastapi import HTTPException
 
 
 @pytest.fixture()
@@ -235,3 +237,32 @@ class TestLifecycleStatus:
         finally:
             fake.finish.set()
             await asyncio.to_thread(fake.done.wait, 5)
+
+
+class TestBusyRejection:
+    """A busy rejection is logged without the client's address."""
+
+    async def test_busy_rejection_log_omits_the_client_address(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        client_ip = "203.0.113.7"
+
+        async def write_raw(_: Path) -> None:
+            raise AssertionError("a busy rejection must not write the upload")
+
+        upload = denoise._Upload(client_ip, ".wav", "a.wav", b"RIFF", 4, write_raw)
+        assert denoise.admission.try_acquire()
+        try:
+            with (
+                caplog.at_level(logging.DEBUG, logger="app.routes.denoise"),
+                pytest.raises(HTTPException) as exc_info,
+            ):
+                await denoise._run_admitted(MagicMock(), upload)
+        finally:
+            denoise.admission.release()
+
+        assert exc_info.value.status_code == 503
+        busy = [r for r in caplog.records if "capacity busy" in r.getMessage()]
+        assert len(busy) == 1
+        assert busy[0].levelno == logging.WARNING
+        assert all(client_ip not in r.getMessage() for r in caplog.records)
