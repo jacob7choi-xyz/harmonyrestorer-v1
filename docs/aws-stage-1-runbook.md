@@ -36,6 +36,7 @@ ALARM=harmonyrestorer-backend-busy
 THROTTLE_ALARM=harmonyrestorer-backend-throttles
 ERRORS_ALARM=harmonyrestorer-backend-errors
 LOG_ALARM=harmonyrestorer-backend-error-logs
+KS_ERRORS_ALARM=harmonyrestorer-kill-switch-errors
 TOPIC=harmonyrestorer-alarms
 BUDGET=harmonyrestorer-monthly
 FRONTEND_ORIGIN=https://harmonyrestorer.online
@@ -382,14 +383,41 @@ Two more alarms email when something fails, added on 2026-11-08. Lambda's `Error
 
 The filter test prints `1`: only the JSON ERROR line matches. To test the email, set each alarm to `ALARM` with `set-alarm-state`, as in precondition 7, then back to `OK`. On 2026-11-08 both emails arrived, in Gmail's Updates tab; a Gmail filter on the sender can keep them in the inbox.
 
+The alarms above watch the backend function only. A failed close raises in the kill switch, and Lambda retries an asynchronous invocation and then drops it, so a fourth alarm emails when the kill switch itself fails. The cost alarm's own email says only that the alarm fired, not that the URL was closed.
+
+```bash
+"$AWS" cloudwatch put-metric-alarm --alarm-name "$KS_ERRORS_ALARM" \
+  --namespace AWS/Lambda --metric-name Errors \
+  --dimensions Name=FunctionName,Value="$KS_FUNCTION" \
+  --statistic Sum --period 300 --evaluation-periods 1 \
+  --threshold 1 --comparison-operator GreaterThanOrEqualToThreshold \
+  --treat-missing-data notBreaching --alarm-actions "$TOPIC_ARN"
+```
+
+**Updating the kill switch.** The function is not deployed by CI. After a change to `ops/kill_switch/handler.py`, upload it again and check that `ALARM_NAME` names the cost alarm. The handler closes the URL for any alarm entering `ALARM`, and logs at ERROR when the name differs from `ALARM_NAME`, because the resource policy above lets only `$ALARM` invoke it.
+
+```bash
+(cd ops/kill_switch && zip -j "$WORK/kill-switch.zip" handler.py)
+"$AWS" lambda update-function-code --function-name "$KS_FUNCTION" \
+  --zip-file "fileb://$WORK/kill-switch.zip" --query LastUpdateStatus --output text
+"$AWS" lambda wait function-updated-v2 --function-name "$KS_FUNCTION"
+"$AWS" lambda get-function-configuration --function-name "$KS_FUNCTION" \
+  --query Environment.Variables.ALARM_NAME --output text
+"$AWS" lambda invoke --function-name "$KS_FUNCTION" --cli-binary-format raw-in-base64-out \
+  --payload '{"source": "runbook-check"}' "$WORK/ks-out.json" --query StatusCode --output text
+cat "$WORK/ks-out.json"
+```
+
+Passing: the `ALARM_NAME` line prints the value of `$ALARM`, the invoke prints `200`, and `ks-out.json` holds `"ignored"`, because an event that is not from CloudWatch leaves the URL alone. This check does not close the URL; precondition 7 (step 10) is the test that does.
+
 **To verify:** which resource ARN IAM checks when `lambda:UpdateFunctionUrlConfig` names an alias; the pages read do not say, so the policy lists the function's ARN and the alias's ARN. On 2026-11-07 the kill switch made the change with this policy (precondition 7), which does not show which of the two ARNs IAM matched.
 
-Check: `"$AWS" cloudwatch describe-alarms --alarm-names "$ALARM" "$THROTTLE_ALARM" "$ERRORS_ALARM" "$LOG_ALARM" --query "MetricAlarms[].[AlarmName,StateValue,Threshold,Period]"`. The kill switch itself is tested in step 10, after the URL exists.
+Check: `"$AWS" cloudwatch describe-alarms --alarm-names "$ALARM" "$THROTTLE_ALARM" "$ERRORS_ALARM" "$LOG_ALARM" "$KS_ERRORS_ALARM" --query "MetricAlarms[].[AlarmName,StateValue,Threshold,Period]"`. The kill switch itself is tested in step 10, after the URL exists.
 
 Undo, in this order:
 
 ```bash
-"$AWS" cloudwatch delete-alarms --alarm-names "$ALARM" "$THROTTLE_ALARM" "$ERRORS_ALARM" "$LOG_ALARM"
+"$AWS" cloudwatch delete-alarms --alarm-names "$ALARM" "$THROTTLE_ALARM" "$ERRORS_ALARM" "$LOG_ALARM" "$KS_ERRORS_ALARM"
 "$AWS" logs delete-metric-filter --log-group-name "/aws/lambda/$FUNCTION" --filter-name app-error-logs
 "$AWS" lambda delete-function --function-name "$KS_FUNCTION"
 "$AWS" iam delete-role-policy --role-name "$KS_ROLE" --policy-name close-function-url
