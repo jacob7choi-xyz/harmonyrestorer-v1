@@ -107,4 +107,10 @@ print(f"restored WAV: {frames} frames at {rate} Hz")
 sys.exit(0 if frames > 0 else 1)
 ' || fail "the downloaded file is not a WAV with audio frames"
 
+# A client address can identify a person, so uvicorn's access log is off (Dockerfile CMD).
+# Checked after the upload above succeeded, so the line it would have written is due.
+if docker logs "$CONTAINER" 2>&1 | grep -q '"POST /api/v1/denoise'; then
+  fail "uvicorn's access log is on, and it records each request's client address"
+fi
+
 printf 'RUNTIME IMAGE CHECK PASSED\n'
