@@ -17,13 +17,13 @@ Read at commit `8eb0acb`.
 - The image runs one uvicorn worker (`Dockerfile:113`), so a container serves its requests in one process.
 - Job records and request counts are kept in the process's memory (`backend/app/services/job_store.py`, `backend/app/services/rate_limit.py`), and result files on the container's disk (`backend/app/services/file_store.py`). These are the only adapters.
 - Inference admission allows `INFERENCE_CONCURRENCY` inferences at once per process, 1 by default, and an upload that finds no free slot gets 503 (`backend/app/routes/denoise.py:44`, `:271-277`). Transcoding has its own slot (`backend/app/services/transcode.py:32`).
-- The upload request waits for inference to finish before it replies (`backend/app/routes/denoise.py:391`).
-- Uploads and results are written under `UPLOAD_DIR` and `PROCESSED_DIR`, which default to `backend/uploads` and `backend/processed` (`backend/app/config.py:77-78`).
-- A cleanup loop started in the app's lifespan removes COMPLETED and FAILED jobs past `JOB_TTL_SECONDS`, with their files (`backend/app/main.py:59-67`, `:107`). It runs only while the process runs.
-- The per-IP job cap counts COMPLETED jobs until they expire (`backend/app/services/job_store.py:22-24`). With the defaults, `MAX_JOBS_PER_IP=3` and `JOB_TTL_SECONDS=3600` (`backend/app/config.py:168`, `:177`), one client identity can start three uploads an hour. `MAX_TOTAL_JOBS` defaults to 100 (`:174`).
-- Uploads are limited to 10 per 60 s per client (`backend/app/config.py:117`) and downloads, counted separately, to 60 per 3,600 s (`:126-135`), both counted in the process's memory (`backend/app/services/rate_limit.py`, routes at `backend/app/middleware.py:19-20`). Status requests are not limited.
-- The client identity is the connection's address by default. With `CLIENT_IDENTITY=lambda_request_context` it is `http.sourceIp` from the `x-amzn-request-context` header, and an upload or download without a usable value gets 503 (`backend/app/client_identity.py:18-46`, `backend/app/config.py:145`).
-- With `CORS_ORIGINS` empty, the app adds no CORS middleware (`backend/app/main.py:114-134`).
+- The upload request waits for inference to finish before it replies (`backend/app/routes/denoise.py:447`).
+- Uploads and results are written under `UPLOAD_DIR` and `PROCESSED_DIR`, which default to `backend/uploads` and `backend/processed` (`backend/app/config.py:92-93`).
+- A cleanup loop started in the app's lifespan removes COMPLETED and FAILED jobs past `JOB_TTL_SECONDS`, with their files (`backend/app/main.py:59-70`, `:110`). It runs only while the process runs.
+- The per-IP job cap counts COMPLETED jobs until they expire (`backend/app/services/job_store.py:22-24`). With the defaults, `MAX_JOBS_PER_IP=3` and `JOB_TTL_SECONDS=3600` (`backend/app/config.py:205`, `:196`), one client identity can start three uploads an hour. `MAX_TOTAL_JOBS` defaults to 100 (`:202`).
+- Uploads are limited to 10 per 60 s per client (`backend/app/config.py:132`) and downloads, counted separately, to 60 per 3,600 s (`:141-150`), both counted in the process's memory (`backend/app/services/rate_limit.py`, routes at `backend/app/middleware.py:20-24`). Status requests are not limited.
+- The client identity is the connection's address by default. With `CLIENT_IDENTITY=lambda_request_context` it is `http.sourceIp` from the `x-amzn-request-context` header, and an upload or download without a usable value gets 503 (`backend/app/client_identity.py:22-94`, `backend/app/config.py:160`).
+- With `CORS_ORIGINS` empty, the app adds no CORS middleware (`backend/app/main.py:117-137`).
 - Uploads may be up to 50 MiB by default (`backend/app/config.py:114`). The frontend checks the limit set when it is built, `VITE_MAX_UPLOAD_MB`, 50 when unset (`frontend/src/config.ts:1`, `:17`), in two places (`frontend/src/App.tsx:374`, `frontend/src/components/UploadArea.tsx:95`). It retries `/status` with backoff on 429 (`frontend/src/api/client.ts:142`).
 
 ### What AWS's documentation says
