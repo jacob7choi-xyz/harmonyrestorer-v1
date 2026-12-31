@@ -78,7 +78,7 @@ These are the documentation's statements. The behaviours this design depends on 
 5. **A new port, `UploadGrants`, with an S3 adapter.** `UPLOAD_GRANTS` selects it: `none` (the default) or `s3`, with `UPLOAD_BUCKET` required for `s3`. The grant routes exist only when `UPLOAD_GRANTS=s3`. `POST /api/v1/denoise` stays, so local and Docker use need no AWS. `FileStore` keeps result files, which stay on the function's local disk in this stage, and downloads keep the download guard (ADR 010, section 3).
 
 6. **Both new routes are rate-limited** per client identity, using the existing limiter and client identity (`backend/app/middleware.py`, `backend/app/client_identity.py`):
-   - The grant route has its own counter, with the upload limit's settings (10 per 60 s by default).
+   - The grant route has its own counter, with the upload limit's settings (10 per 60 s by default, and 10 per 1,200 s on the Lambda function, ADR 009 decision 9).
    - The start route counts against the upload limit, as `POST /api/v1/denoise` does.
 
 7. **The bucket is private and short-lived:**
@@ -137,7 +137,7 @@ The hosted limit stays at 4 MiB until each of these has passed and been recorded
 ### Negative
 
 - Three requests per upload instead of one, and an S3 bucket, a role change and a CORS rule to set up and keep.
-- Grants issued before the kill switch fires stay usable for up to 5 minutes. The cost of S3 abuse is bounded by the rate limit and the lifecycle rule. At 10 grants per minute from one client identity, each with a 50 MiB upload, one day is 14,400 uploads, about 703 GiB. Stored for up to two days before removal, which the lifecycle page does not promise, that is about $1.08 of storage at $0.023 per GB-month, plus $0.07 for the POST requests. This scales with the number of client identities an attacker controls. The $20 budget sends email; it does not stop spending (ADR 009 decision 13).
+- Grants issued before the kill switch fires stay usable for up to 5 minutes. The cost of S3 abuse is bounded by the rate limit and the lifecycle rule. At 10 grants per minute from one client identity, each with a 50 MiB upload, one day is 14,400 uploads, about 703 GiB. Stored for up to two days before removal, which the lifecycle page does not promise, that is about $1.08 of storage at $0.023 per GB-month, plus $0.07 for the POST requests. With the Lambda function's limit of 10 per 1,200 s (ADR 009 decision 9), the same arithmetic gives 720 uploads a day, about 35 GiB, about $0.05 of storage and under $0.01 for the POST requests. This scales with the number of client identities an attacker controls. The $20 budget sends email; it does not stop spending (ADR 009 decision 13).
 - `boto3` becomes a backend dependency.
 - The in-process guard against a double start holds only while one process serves all requests (reserved concurrency of 1).
 

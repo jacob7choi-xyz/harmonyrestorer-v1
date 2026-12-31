@@ -198,7 +198,7 @@ Undo: `"$AWS" iam delete-role-policy --role-name "$EXEC_ROLE" --policy-name writ
 
 ## 6. Function
 
-ADR 009 decisions 1, 3, 5 to 9. Every limit is set explicitly. `CORS_ORIGINS` is empty so that only the function URL adds CORS headers (the app then adds no CORS middleware). Reserved concurrency 1 is set right after creation; the function has no URL yet, so it has no public endpoint in between.
+ADR 009 decisions 1, 3, 5 to 9. Every limit is set explicitly. The job caps and the upload limit are sized so that the work they allow stays under the kill switch's threshold (ADR 009, Job caps and the kill switch). To change one on the existing function, update the whole environment, publish a version and move `live`, as in precondition 1 of step 10, then warm the version as in step 7. `CORS_ORIGINS` is empty so that only the function URL adds CORS headers (the app then adds no CORS middleware). Reserved concurrency 1 is set right after creation; the function has no URL yet, so it has no public endpoint in between.
 
 ```bash
 cat > "$WORK/function-env.json" <<'EOF'
@@ -209,11 +209,11 @@ cat > "$WORK/function-env.json" <<'EOF'
   "PROCESSED_DIR": "/tmp/processed",
   "MAX_UPLOAD_BYTES": "4194304",
   "MAX_ARTIFACT_BYTES": "1073741824",
-  "MAX_JOBS_PER_IP": "6",
+  "MAX_JOBS_PER_IP": "3",
   "JOB_TTL_SECONDS": "1200",
-  "MAX_TOTAL_JOBS": "24",
+  "MAX_TOTAL_JOBS": "6",
   "RATE_LIMIT_MAX_REQUESTS": "10",
-  "RATE_LIMIT_WINDOW_SECONDS": "60",
+  "RATE_LIMIT_WINDOW_SECONDS": "1200",
   "DOWNLOAD_RATE_LIMIT_MAX_REQUESTS": "60",
   "DOWNLOAD_RATE_LIMIT_WINDOW_SECONDS": "3600",
   "ENABLE_DOCS": "false",
