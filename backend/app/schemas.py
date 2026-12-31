@@ -29,7 +29,7 @@ class JobStatus(BaseModel):
     client_ip: str = Field(
         default="",
         exclude=True,
-        description="Internal-only client IP used for per-client job caps.",
+        description="Internal-only client key (IPv4 address or IPv6 /64) used for per-client job caps.",
     )
     download_stem: str = Field(
         default="audio",
