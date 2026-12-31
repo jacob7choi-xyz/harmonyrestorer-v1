@@ -155,3 +155,17 @@ The result leaves these open:
 - The mixtures add old surface noise to clean recordings rather than using real 78 rpm transfers, as in Phase 0, so they lack the recording character of acoustic-era transfers.
 - One noise set (the 987 Aalto discs) and four SNRs were measured.
 - Two measures were used, SI-SNR improvement and LSD. Neither was checked against listening here.
+
+## Decision
+
+On 2026-12-31 the project owner decided that model v2 is not shipped. v1's checkpoint stays pinned and served, so nothing about the deployed backend changes.
+
+The basis is the result above: neither arm counts as better than v1, because in `solo_piano` each arm's LSD difference lies entirely above zero. In the band analysis (`docs/model-v2-lsd-bands.md`, `solo_piano`), band 6 (4 to 8 kHz) is the one band where both arms' LSD is clearly above v1's, by 0.710 for `mixed` and 3.387 for `synthetic`; bands 1, 3, 4 and 5 are below v1's, and band 2 is above by 0.040 and 0.142. That analysis does not say which change to model v2 would close the gap.
+
+Three later pilot experiments, not tracked in the repository, did not supply such a change. Each used 3 seeds, trained on model v2's development pairs and was measured on development recordings, not on the fresh partition, under rules stated before it ran. The first replaced only the generator's operator layer with the one described in the Op-GAN paper, for 1,000 steps; it was better than the current layer on the selection measure and on 2 to 4 kHz LSD, and not on 4 to 8 kHz LSD. The second trained the paper's whole system for 40 epochs; the current recipe was better on every measure the rule compared. The third replaced the spectral term of the current loss with a multi-resolution STFT loss for 40 epochs; no measure the rule decides on could be told apart from the current loss. These pilots are small and test three changes only; they do not show that no change would close the gap.
+
+What remains:
+
+- The selected checkpoints and their digests stay recorded in `docs/model-v2-checkpoints.md`.
+- The fresh partition has been used for this comparison. A model changed in response to these results needs another fresh partition before it is compared with v1, as "Why the benchmark's test partition is not v2's test" states.
+- Reopening model v2 needs a stated hypothesis for the gap above 4 kHz in `solo_piano`, written before any new training run.
