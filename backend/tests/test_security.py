@@ -171,6 +171,41 @@ def test_lambda_identity_keys_the_upload_limit_on_the_source_ip(
     assert r.status_code == 200
 
 
+def test_lambda_identity_counts_one_ipv6_64_block_as_one_client(
+    client, mock_denoiser, monkeypatch
+) -> None:
+    """Changing address within one /64 does not get a client past the upload limit."""
+    from tests.conftest import _clear_rate_limiter
+
+    monkeypatch.setattr(
+        settings, "client_identity_source", ClientIdentitySource.LAMBDA_REQUEST_CONTEXT
+    )
+    monkeypatch.setattr(settings, "max_jobs_per_ip", 100)
+    _clear_rate_limiter(app)
+    _clear_job_store(app)
+
+    for i in range(settings.rate_limit_max_requests):
+        r = client.post(
+            "/api/v1/denoise",
+            headers=_lambda_context_header(f"2001:db8:0:1::{i + 1:x}"),
+            files={"file": (f"a{i}.wav", SMALL_WAV, "audio/wav")},
+        )
+        assert r.status_code == 200, f"Request {i + 1} from the block should succeed"
+    r = client.post(
+        "/api/v1/denoise",
+        headers=_lambda_context_header("2001:db8:0:1:ffff::1"),
+        files={"file": ("a_over.wav", SMALL_WAV, "audio/wav")},
+    )
+    assert r.status_code == 429
+
+    r = client.post(
+        "/api/v1/denoise",
+        headers=_lambda_context_header("2001:db8:0:2::1"),
+        files={"file": ("b.wav", SMALL_WAV, "audio/wav")},
+    )
+    assert r.status_code == 200
+
+
 def test_lambda_identity_without_a_request_context_returns_503(
     client, mock_denoiser, monkeypatch
 ) -> None:

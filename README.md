@@ -129,7 +129,7 @@ How to report a vulnerability, and notes on the supply chain, are in [SECURITY.m
 - Files are stored under generated UUIDs, never client filenames, and job IDs are validated as UUIDs before any storage access.
 
 **Load and abuse**
-- Per-client rate limits: 10 uploads a minute and 60 downloads an hour by default.
+- Per-client rate limits: 10 uploads a minute and 60 downloads an hour by default. A client is its IPv4 address, or the /64 block of its IPv6 address, since one subscriber can usually use any address in a /64.
 - Per-client and global job caps (`MAX_JOBS_PER_IP`, `MAX_TOTAL_JOBS`), with expired jobs cleaned up.
 - One inference at a time. A busy upload is refused at once with 503 and `Retry-After`, and the slot belongs to the work itself, so a cancelled request cannot free it early. Download conversions have their own one-at-a-time slot, and a file being downloaded is protected from cleanup while it is downloaded, for up to 5 minutes by default.
 - A byte budget for stored files, reserved before the work starts, so concurrent jobs cannot together exceed it as long as each job's worst-case estimate holds.
