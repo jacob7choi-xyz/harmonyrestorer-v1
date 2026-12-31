@@ -68,7 +68,6 @@ def test_the_alarm_entering_alarm_closes_the_url() -> None:
     [
         _alarm_event(state="OK"),
         _alarm_event(state="INSUFFICIENT_DATA"),
-        _alarm_event(name="some-other-alarm"),
         _alarm_event(source="aws.events"),
         {},
         {"source": "aws.cloudwatch", "alarmData": "not an object"},
@@ -77,7 +76,6 @@ def test_the_alarm_entering_alarm_closes_the_url() -> None:
     ids=[
         "state OK",
         "state INSUFFICIENT_DATA",
-        "another alarm",
         "not from CloudWatch",
         "empty event",
         "alarmData not an object",
@@ -85,11 +83,31 @@ def test_the_alarm_entering_alarm_closes_the_url() -> None:
     ],
 )
 def test_other_events_leave_the_url_alone(event: dict) -> None:
-    """Anything but the configured alarm in state ALARM makes no API call."""
+    """Anything but a CloudWatch alarm in state ALARM makes no API call."""
     client = FakeClient()
 
     assert _handle(event, client) == "ignored"
     assert client.calls == []
+
+
+def test_an_alarm_with_an_unexpected_name_still_closes_the_url(caplog) -> None:
+    """A name that differs from ALARM_NAME is a configuration error, and the URL is closed.
+
+    Only the configured alarm may invoke the function (its resource policy names the
+    alarm's ARN), so a different name points to a wrong ALARM_NAME setting. Leaving the
+    URL public then would turn that mistake into an open site while the cost alarm fires.
+    """
+    client = FakeClient()
+
+    with caplog.at_level("ERROR", logger=handler.__name__):
+        assert _handle(_alarm_event(name="some-other-alarm"), client) == "closed"
+
+    assert client.calls == [
+        {"FunctionName": FUNCTION, "Qualifier": QUALIFIER, "AuthType": "AWS_IAM"}
+    ]
+    errors = [r.getMessage() for r in caplog.records if r.levelname == "ERROR"]
+    assert len(errors) == 1
+    assert "some-other-alarm" in errors[0] and ALARM in errors[0]
 
 
 def test_a_failed_update_raises() -> None:

@@ -43,14 +43,20 @@ def handle(
     qualifier: str,
     alarm_name: str,
 ) -> str:
-    """Close the function URL if *event* is the expected alarm entering ALARM.
+    """Close the function URL if *event* is a CloudWatch alarm entering ALARM.
+
+    Only the configured alarm may invoke this function: its resource policy names
+    that alarm's ARN (runbook step 8). An alarm whose name differs from *alarm_name*
+    therefore means ALARM_NAME is set wrong. The URL is closed anyway and the mismatch
+    is logged at ERROR, because skipping the close would leave the site public while
+    the cost alarm fires.
 
     Args:
         event: The payload Lambda passes to the function.
         client: A Lambda client.
         function_name: The backend function whose URL is closed.
         qualifier: The alias the URL belongs to.
-        alarm_name: The only alarm this function acts on.
+        alarm_name: The alarm this function is configured for.
 
     Returns:
         "closed" when the URL was set to AWS_IAM, otherwise "ignored".
@@ -64,12 +70,19 @@ def handle(
     state = alarm_data.get("state") if isinstance(alarm_data, dict) else None
     state_value = state.get("value") if isinstance(state, dict) else None
 
-    if event.get("source") != ALARM_SOURCE or received_name != alarm_name:
-        logger.warning("Ignoring an event that is not from alarm %s", alarm_name)
+    if event.get("source") != ALARM_SOURCE:
+        logger.warning("Ignoring an event that is not from a CloudWatch alarm")
         return "ignored"
     if state_value != ALARM_STATE:
-        logger.info("Alarm %s is in state %s; leaving the URL as it is", alarm_name, state_value)
+        logger.info("Alarm %s is in state %s; leaving the URL as it is", received_name, state_value)
         return "ignored"
+    if received_name != alarm_name:
+        logger.error(
+            "Alarm %s invoked the kill switch, which is configured for alarm %s; "
+            "closing the URL anyway. Check the ALARM_NAME setting.",
+            received_name,
+            alarm_name,
+        )
 
     client.update_function_url_config(
         FunctionName=function_name, Qualifier=qualifier, AuthType=CLOSED_AUTH_TYPE
