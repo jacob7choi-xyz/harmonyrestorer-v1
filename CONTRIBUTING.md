@@ -189,6 +189,6 @@ These are enforced and tested:
 - Allowed extensions: .wav, .mp3, .flac, .ogg, .m4a, .aac
 - Filenames stored as UUIDs (never trust client input)
 - Path traversal prevention on all file operations
-- Rate limiting: 10 requests/minute per IP on upload
+- Rate limiting: 10 uploads a minute per client by default, where a client is its IPv4 address or the /64 block of its IPv6 address
 - No stack traces in error responses
 - Credentials via environment variables only
