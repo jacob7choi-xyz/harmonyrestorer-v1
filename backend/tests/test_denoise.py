@@ -12,7 +12,7 @@ from app.services.audio_decode import decoded_size_cap
 from app.services.engines import input_sample_rate, peak_output_bytes
 from app.services.job_store import JobStore
 
-from tests.conftest import _clear_job_store
+from tests.conftest import _clear_job_store, _fake_decode
 
 SMALL_WAV = b"RIFF" + b"\x00" * 4 + b"WAVE" + b"\x00" * 32
 
@@ -587,52 +587,120 @@ def test_download_invalid_uuid(client) -> None:
 # --- Duration validation ---
 
 
-def test_per_ip_cap_returns_429_and_removes_input_file(client, mock_decode, monkeypatch) -> None:
-    """Per-IP cap rejection returns 429, creates no new job, and leaves no input file behind.
+def test_a_client_at_its_job_cap_is_refused_before_the_upload_is_decoded(
+    client, mock_decode, monkeypatch
+) -> None:
+    """A client at its per-IP cap gets 429 without paying for a decode, and nothing is left.
 
-    Uses max_jobs_per_ip=1 (a valid production config) with one existing COMPLETED job
-    from the same IP so the cap is already at its limit. Covers the route cleanup path
-    that fires after the temp file has been renamed to input_path: if that cleanup were
-    missing, rejected uploads would accumulate on disk indefinitely.
+    Uses max_jobs_per_ip=1 with one existing COMPLETED job from the same client.
     """
+    from app.routes import denoise as denoise_module
+
     monkeypatch.setattr(settings, "max_jobs_per_ip", 1)
     _clear_job_store(app)
     # "testclient" is the peer host Starlette's TestClient reports via request.client.host
     _add_completed_job("existing", "testclient")
     upload_files_before = set(settings.upload_dir.iterdir())
 
-    r = client.post(
-        "/api/v1/denoise",
-        files={"file": ("test.wav", SMALL_WAV, "audio/wav")},
-    )
+    r = client.post("/api/v1/denoise", files={"file": ("test.wav", SMALL_WAV, "audio/wav")})
 
     assert r.status_code == 429
     assert "Too many active jobs" in r.json()["detail"]
+    mock_decode.assert_not_called()
     assert _job_counts() == {"completed": 1}
     assert set(settings.upload_dir.iterdir()) == upload_files_before
+    assert denoise_module.admission.try_acquire() is True
+    denoise_module.admission.release()
 
 
-def test_global_cap_returns_503_and_removes_input_file(client, mock_decode, monkeypatch) -> None:
-    """Global job cap rejection returns 503, creates no new job, and leaves no input file behind.
+def test_a_full_server_refuses_an_upload_before_decoding_it(
+    client, mock_decode, monkeypatch
+) -> None:
+    """At the global cap an upload gets 503 without paying for a decode, and nothing is left."""
+    from app.routes import denoise as denoise_module
 
-    Uses max_total_jobs=1 with an existing job from a different IP so the global cap
-    fires before the per-IP check. Verifies the same route cleanup path as the 429 case.
-    """
     monkeypatch.setattr(settings, "max_total_jobs", 1)
     monkeypatch.setattr(settings, "max_jobs_per_ip", 1)
     _clear_job_store(app)
     _add_completed_job("existing", "other-client")
     upload_files_before = set(settings.upload_dir.iterdir())
 
-    r = client.post(
-        "/api/v1/denoise",
-        files={"file": ("test.wav", SMALL_WAV, "audio/wav")},
-    )
+    r = client.post("/api/v1/denoise", files={"file": ("test.wav", SMALL_WAV, "audio/wav")})
 
     assert r.status_code == 503
     assert "Server is busy" in r.json()["detail"]
+    mock_decode.assert_not_called()
     assert _job_counts() == {"completed": 1}
     assert set(settings.upload_dir.iterdir()) == upload_files_before
+    assert denoise_module.admission.try_acquire() is True
+    denoise_module.admission.release()
+
+
+def _decode_while_another_job_takes_the_last_place(client_ip: str):  # type: ignore[no-untyped-def]
+    """A decode stand-in that, while it runs, lets a competing job take the last place."""
+
+    def decode(source, destination, **kwargs):  # type: ignore[no-untyped-def]
+        duration = _fake_decode(source, destination, **kwargs)
+        _add_completed_job("competitor", client_ip)
+        return duration
+
+    return decode
+
+
+def test_per_ip_cap_reached_during_the_decode_returns_429_and_leaves_nothing(
+    client, mock_decode, monkeypatch
+) -> None:
+    """The cap is checked again when the job is recorded, after the decode.
+
+    The early check passes, a competing job from the same client takes its last place
+    while the upload decodes, and the job record is refused: 429, no new job, the
+    decoded input removed, and the admission slot and byte reservation released.
+    """
+    from app.routes import denoise as denoise_module
+
+    monkeypatch.setattr(settings, "max_jobs_per_ip", 1)
+    _clear_job_store(app)
+    mock_decode.side_effect = _decode_while_another_job_takes_the_last_place("testclient")
+    budget = denoise_module.artifact_budget
+    reserved_before = budget._reserved
+    upload_files_before = set(settings.upload_dir.iterdir())
+
+    r = client.post("/api/v1/denoise", files={"file": ("test.wav", SMALL_WAV, "audio/wav")})
+
+    assert r.status_code == 429
+    assert "Too many active jobs" in r.json()["detail"]
+    mock_decode.assert_called_once()
+    assert _job_counts() == {"completed": 1}
+    assert set(settings.upload_dir.iterdir()) == upload_files_before
+    assert budget._reserved == reserved_before
+    assert denoise_module.admission.try_acquire() is True
+    denoise_module.admission.release()
+
+
+def test_global_cap_reached_during_the_decode_returns_503_and_leaves_nothing(
+    client, mock_decode, monkeypatch
+) -> None:
+    """As for the per-IP cap, with a competing job from another client filling the server."""
+    from app.routes import denoise as denoise_module
+
+    monkeypatch.setattr(settings, "max_total_jobs", 1)
+    monkeypatch.setattr(settings, "max_jobs_per_ip", 1)
+    _clear_job_store(app)
+    mock_decode.side_effect = _decode_while_another_job_takes_the_last_place("other-client")
+    budget = denoise_module.artifact_budget
+    reserved_before = budget._reserved
+    upload_files_before = set(settings.upload_dir.iterdir())
+
+    r = client.post("/api/v1/denoise", files={"file": ("test.wav", SMALL_WAV, "audio/wav")})
+
+    assert r.status_code == 503
+    assert "Server is busy" in r.json()["detail"]
+    mock_decode.assert_called_once()
+    assert _job_counts() == {"completed": 1}
+    assert set(settings.upload_dir.iterdir()) == upload_files_before
+    assert budget._reserved == reserved_before
+    assert denoise_module.admission.try_acquire() is True
+    denoise_module.admission.release()
 
 
 def test_download_after_job_cleanup(client, mock_denoiser) -> None:

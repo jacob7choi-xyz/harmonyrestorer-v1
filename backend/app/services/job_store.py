@@ -52,6 +52,22 @@ class JobStore(Protocol):
         """
         ...
 
+    async def ensure_capacity(self, client_ip: str) -> None:
+        """Raise if a job for client_ip would exceed a job cap right now.
+
+        An early refusal, so that a request over a cap is turned away before it
+        does any work. It adds nothing and does not reserve a place: another job
+        can take the last place before create, which stays the check that holds.
+
+        Args:
+            client_ip: The client's identity; an empty string skips the per-IP cap.
+
+        Raises:
+            JobCapError: If the global cap is reached.
+            IPJobCapError: If the per-IP cap is reached for client_ip.
+        """
+        ...
+
     async def get(self, job_id: str) -> JobStatus | None:
         """Return the job, or None if there is no such job or it has expired.
 
@@ -128,15 +144,7 @@ class InMemoryJobStore:
 
     async def create(self, job_id: str, client_ip: str, download_stem: str) -> JobStatus:
         """Add a QUEUED job, unless that would exceed a job cap."""
-        global_count = self._count_resource_occupying_jobs()
-        if global_count >= self._max_total_jobs:
-            raise JobCapError(f"Global job cap reached ({global_count}/{self._max_total_jobs})")
-        if client_ip:
-            ip_count = self._count_resource_occupying_jobs(client_ip)
-            if ip_count >= self._max_jobs_per_ip:
-                raise IPJobCapError(
-                    f"Per-IP job cap reached for {client_ip} ({ip_count}/{self._max_jobs_per_ip})"
-                )
+        self._check_caps(client_ip)
         job = JobStatus(
             job_id=job_id,
             client_ip=client_ip,
@@ -216,6 +224,22 @@ class InMemoryJobStore:
             job.completed_at is not None
             and (now - job.completed_at).total_seconds() > self._job_ttl_seconds
         )
+
+    async def ensure_capacity(self, client_ip: str) -> None:
+        """Raise if a job for client_ip would exceed a job cap right now."""
+        self._check_caps(client_ip)
+
+    def _check_caps(self, client_ip: str) -> None:
+        """Raise JobCapError or IPJobCapError if one more job for client_ip exceeds a cap."""
+        global_count = self._count_resource_occupying_jobs()
+        if global_count >= self._max_total_jobs:
+            raise JobCapError(f"Global job cap reached ({global_count}/{self._max_total_jobs})")
+        if client_ip:
+            ip_count = self._count_resource_occupying_jobs(client_ip)
+            if ip_count >= self._max_jobs_per_ip:
+                raise IPJobCapError(
+                    f"Per-IP job cap reached for {client_ip} ({ip_count}/{self._max_jobs_per_ip})"
+                )
 
     def _count_resource_occupying_jobs(self, client_ip: str | None = None) -> int:
         """Count jobs in a resource-occupying status, for one client or for all."""

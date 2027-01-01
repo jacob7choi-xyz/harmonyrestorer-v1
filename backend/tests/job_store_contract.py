@@ -154,6 +154,60 @@ class JobStoreContract:
         assert all(isinstance(r, JobCapError) for r in results if isinstance(r, BaseException))
         assert sum((await store.counts()).values()) == 3
 
+    # --- capacity check ---
+
+    async def test_ensure_capacity_passes_below_both_caps_and_adds_nothing(
+        self, make_store: MakeStore
+    ) -> None:
+        """A client with room under both caps passes, and no job is added."""
+        store = make_store(2, 1, 3600, FakeWallClock())
+        await store.create("other", "client-b", "audio")
+
+        await store.ensure_capacity("client-a")
+
+        assert await store.counts() == {"queued": 1}
+
+    async def test_ensure_capacity_refuses_when_the_global_cap_is_reached(
+        self, make_store: MakeStore
+    ) -> None:
+        """The global cap refuses with JobCapError, counting QUEUED, PROCESSING and COMPLETED."""
+        store = make_store(3, 3, 3600, FakeWallClock())
+        await store.create("queued", "client-b", "audio")
+        await _processing(store, "processing", "client-b")
+        await _processing(store, "completed", "client-c")
+        assert await store.complete("completed", 1.0, "/download/completed")
+
+        with pytest.raises(JobCapError):
+            await store.ensure_capacity("client-a")
+
+    async def test_ensure_capacity_refuses_only_the_client_at_its_cap(
+        self, make_store: MakeStore
+    ) -> None:
+        """A client at its cap is refused with IPJobCapError; another client passes."""
+        store = make_store(10, 1, 3600, FakeWallClock())
+        await store.create("a1", "client-a", "audio")
+
+        with pytest.raises(IPJobCapError):
+            await store.ensure_capacity("client-a")
+        await store.ensure_capacity("client-b")
+
+    async def test_ensure_capacity_ignores_failed_jobs(self, make_store: MakeStore) -> None:
+        """A FAILED job holds no place, as for create."""
+        store = make_store(1, 1, 3600, FakeWallClock())
+        await _processing(store, "failed", "client-a")
+        assert await store.fail("failed")
+
+        await store.ensure_capacity("client-a")
+
+    async def test_ensure_capacity_with_no_client_checks_only_the_global_cap(
+        self, make_store: MakeStore
+    ) -> None:
+        """An empty client identity is not grouped under one per-IP cap, as for create."""
+        store = make_store(10, 1, 3600, FakeWallClock())
+        await store.create("first", "", "audio")
+
+        await store.ensure_capacity("")
+
     # --- status changes ---
 
     async def test_a_job_moves_from_queued_to_processing_to_completed(

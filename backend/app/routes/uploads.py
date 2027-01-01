@@ -160,9 +160,11 @@ async def grant_upload(request: Request, body: UploadGrantRequest) -> UploadGran
 async def start_upload(request: Request, upload_id: str) -> DenoiseUploadResponse:
     """Check a granted upload, then denoise it as POST /api/v1/denoise does.
 
-    Admission or storage-budget refusals (503) leave the object, so the start can be
-    retried; every other refusal deletes it. A start for an upload whose start is
-    already in progress is refused with 409.
+    A job cap refusal found before the fetch (429 or 503), and admission or
+    storage-budget refusals (503), leave the object, so the start can be retried. A
+    cap reached while the object is fetched and decoded, and every other refusal,
+    delete it. A start for an upload whose start is already in progress is refused
+    with 409.
     """
     grants = _grants(request)
     upload_id = _checked_upload_id(upload_id)

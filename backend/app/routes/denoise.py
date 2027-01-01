@@ -353,26 +353,42 @@ async def _save_and_decode(
         raw_path.unlink(missing_ok=True)
 
 
+def _cap_refusal(exc: IPJobCapError | JobCapError) -> HTTPException:
+    """The reply to an upload refused by a job cap: 429 for the client's, 503 for the server's."""
+    # The client is not named: the exception's message holds its address
+    if isinstance(exc, IPJobCapError):
+        logger.info("Refused an upload: the client is at its job cap")
+        return HTTPException(
+            status_code=429,
+            detail="Too many active jobs for your IP. Try again later.",
+        )
+    logger.info("Refused an upload: the server is at its job cap")
+    return HTTPException(status_code=503, detail="Server is busy. Try again later.")
+
+
+async def _ensure_capacity(store: JobStore, client_ip: str) -> None:
+    """Refuse an upload with 429 or 503 before any work when a job cap is already reached."""
+    try:
+        await store.ensure_capacity(client_ip)
+    except (IPJobCapError, JobCapError) as exc:
+        raise _cap_refusal(exc) from exc
+
+
 async def _record_job(store: JobStore, job_id: str, upload: _Upload, input_path: Path) -> None:
-    """Create the job record; on refusal, remove the decoded input and reply 429 or 503."""
+    """Create the job record; on refusal, remove the decoded input and reply 429 or 503.
+
+    The caps were checked before the decode, but another job can take the last
+    place during it, so create checks them again and its refusal is final.
+    """
     try:
         await store.create(
             job_id,
             client_ip=upload.client_ip,
             download_stem=_sanitize_download_stem(upload.filename),
         )
-    except IPJobCapError as exc:
+    except (IPJobCapError, JobCapError) as exc:
         input_path.unlink(missing_ok=True)
-        raise HTTPException(
-            status_code=429,
-            detail="Too many active jobs for your IP. Try again later.",
-        ) from exc
-    except JobCapError as exc:
-        input_path.unlink(missing_ok=True)
-        raise HTTPException(
-            status_code=503,
-            detail="Server is busy. Try again later.",
-        ) from exc
+        raise _cap_refusal(exc) from exc
     except Exception:
         # Any other failure to record the job still leaves the decoded
         # upload with no owner; remove it, then let the error handler reply
@@ -401,14 +417,18 @@ async def _start_lifecycle(
 async def _run_admitted(
     request: Request, upload: _Upload
 ) -> tuple[JobStore, str, asyncio.Task[None]]:
-    """Admit the upload, decode it, record the job and start inference.
+    """Check the job caps, admit the upload, decode it, record the job and start inference.
 
-    The admission slot and the byte reservation are held here until the inference
-    task takes them over; any failure before that point releases both.
+    The caps are checked first, so an upload over a cap costs no decode and a granted
+    upload is not yet fetched. The admission slot and the byte reservation are held
+    here until the inference task takes them over; any failure before that point
+    releases both.
 
     Returns:
         The job store, the new job's ID, and its inference task.
     """
+    store: JobStore = request.app.state.job_store
+    await _ensure_capacity(store, upload.client_ip)
     _acquire_admission()
     job_id = str(uuid.uuid4())
     # Engines read only the decoded WAV, never the upload as received
@@ -427,7 +447,6 @@ async def _run_admitted(
             )
         reservation_made = True
         await _save_and_decode(upload, job_id, input_path, sample_rate)
-        store: JobStore = request.app.state.job_store
         await _record_job(store, job_id, upload, input_path)
         task = await _start_lifecycle(request, store, job_id, input_path, reservation)
         slot_transferred = True

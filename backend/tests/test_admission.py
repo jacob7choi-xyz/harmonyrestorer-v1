@@ -251,13 +251,16 @@ class TestBusyRejection:
             raise AssertionError("a busy rejection must not write the upload")
 
         upload = denoise._Upload(client_ip, ".wav", "a.wav", b"RIFF", 4, write_raw)
+        # The caps are checked before admission, so the request needs a store with room
+        request = MagicMock()
+        request.app.state.job_store = build_job_store(JobStoreBackend.MEMORY)
         assert denoise.admission.try_acquire()
         try:
             with (
                 caplog.at_level(logging.DEBUG, logger="app.routes.denoise"),
                 pytest.raises(HTTPException) as exc_info,
             ):
-                await denoise._run_admitted(MagicMock(), upload)
+                await denoise._run_admitted(request, upload)
         finally:
             denoise.admission.release()
 
