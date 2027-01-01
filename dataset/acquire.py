@@ -26,6 +26,7 @@ import json
 import logging
 import os
 from pathlib import Path
+from typing import Any
 
 import internetarchive as ia
 
@@ -111,42 +112,7 @@ def download_item(
         item.metadata.get("title", identifier),
     )
 
-    downloaded = 0
-    for f in audio_files:
-        filename = f["name"]
-        # Flatten nested paths and prefix with identifier for uniqueness
-        safe_name = f"{identifier}__{filename}".replace("/", "_")
-        output_path = output_dir / safe_name
-
-        if output_path.exists():
-            logger.debug("Skipping (exists): %s", safe_name)
-            downloaded += 1
-            continue
-
-        try:
-            logger.info("Downloading: %s", safe_name)
-            item.download(
-                files=[filename],
-                destdir=str(output_dir / "_tmp_ia"),
-                no_directory=False,
-                retries=3,
-            )
-
-            # Move from IA's nested structure to flat output
-            ia_path = output_dir / "_tmp_ia" / identifier / filename
-            if ia_path.exists():
-                # The library writes the file itself, so it is fsynced here before it is named
-                with ia_path.open("rb") as written:
-                    os.fsync(written.fileno())
-                ia_path.replace(output_path)
-                downloaded += 1
-            else:
-                logger.warning("Expected file not found after download: %s", ia_path)
-
-        except OSError as e:  # requests' errors, as for get_item above, and the fsync or move
-            logger.error("Download failed for %s: %s", filename, e)
-            if output_path.exists():
-                output_path.unlink()
+    downloaded = sum(_download_one(item, identifier, f["name"], output_dir) for f in audio_files)
 
     # Clean up temp directory
     tmp_dir = output_dir / "_tmp_ia"
@@ -155,6 +121,53 @@ def download_item(
 
     logger.info("Downloaded %d files from %s", downloaded, identifier)
     return downloaded
+
+
+def _download_one(item: Any, identifier: str, filename: str, output_dir: Path) -> bool:
+    """Download one listed file of an item to a flat name in output_dir.
+
+    Args:
+        item: The internetarchive Item the file belongs to.
+        identifier: The item's identifier.
+        filename: The file's name in the item's listing.
+        output_dir: Directory the file is saved in.
+
+    Returns:
+        True if the file is in output_dir afterwards, including when it already was.
+    """
+    # Flatten nested paths and prefix with identifier for uniqueness
+    safe_name = f"{identifier}__{filename}".replace("/", "_")
+    output_path = output_dir / safe_name
+
+    if output_path.exists():
+        logger.debug("Skipping (exists): %s", safe_name)
+        return True
+
+    try:
+        logger.info("Downloading: %s", safe_name)
+        item.download(
+            files=[filename],
+            destdir=str(output_dir / "_tmp_ia"),
+            no_directory=False,
+            retries=3,
+        )
+
+        # Move from IA's nested structure to flat output
+        ia_path = output_dir / "_tmp_ia" / identifier / filename
+        if not ia_path.exists():
+            logger.warning("Expected file not found after download: %s", ia_path)
+            return False
+        # The library writes the file itself, so it is fsynced here before it is named
+        with ia_path.open("rb") as written:
+            os.fsync(written.fileno())
+        ia_path.replace(output_path)
+        return True
+
+    except OSError as e:  # requests' errors, as for get_item above, and the fsync or move
+        logger.error("Download failed for %s: %s", filename, e)
+        if output_path.exists():
+            output_path.unlink()
+        return False
 
 
 def search_and_download(
