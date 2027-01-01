@@ -12,7 +12,7 @@ The goal is a backend that can run on more than one provider: AWS with pay-per-u
 
 ### State the backend keeps in one process
 
-The application code was read at commit `612fc64`.
+The application code was read at commit `612fc64`, and the line citations in this record refer to that commit; the code has changed since, in part because of this decision.
 
 | State | Where | Assumes one process because |
 |---|---|---|
