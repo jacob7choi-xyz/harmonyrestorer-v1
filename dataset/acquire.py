@@ -25,7 +25,8 @@ import argparse
 import json
 import logging
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath
+from typing import Any
 
 import internetarchive as ia
 
@@ -41,6 +42,17 @@ _AUDIO_EXTENSIONS = {".mp3", ".flac", ".wav", ".ogg"}
 _DEFAULT_COLLECTIONS = [
     "MusopenCollectionAsFlac",
 ]
+
+
+def _is_one_name(name: str) -> bool:
+    """True if name is one path component: no separator, and not '', '.' or '..'."""
+    return name not in ("", ".", "..") and "/" not in name and "\\" not in name
+
+
+def _stays_inside(name: str) -> bool:
+    """True if a relative name joined to a folder stays in it: not absolute, no '..' part."""
+    path = PurePosixPath(name)
+    return bool(name) and not path.is_absolute() and ".." not in path.parts and "\\" not in name
 
 
 def download_item(
@@ -64,6 +76,10 @@ def download_item(
     Returns:
         Number of files successfully downloaded.
     """
+    # The identifier names a folder under the download folder, so it must be one name
+    if not _is_one_name(identifier):
+        logger.error("Refusing item identifier %r: it must be a single name", identifier)
+        return 0
     if formats is None:
         formats = _AUDIO_EXTENSIONS
 
@@ -111,42 +127,7 @@ def download_item(
         item.metadata.get("title", identifier),
     )
 
-    downloaded = 0
-    for f in audio_files:
-        filename = f["name"]
-        # Flatten nested paths and prefix with identifier for uniqueness
-        safe_name = f"{identifier}__{filename}".replace("/", "_")
-        output_path = output_dir / safe_name
-
-        if output_path.exists():
-            logger.debug("Skipping (exists): %s", safe_name)
-            downloaded += 1
-            continue
-
-        try:
-            logger.info("Downloading: %s", safe_name)
-            item.download(
-                files=[filename],
-                destdir=str(output_dir / "_tmp_ia"),
-                no_directory=False,
-                retries=3,
-            )
-
-            # Move from IA's nested structure to flat output
-            ia_path = output_dir / "_tmp_ia" / identifier / filename
-            if ia_path.exists():
-                # The library writes the file itself, so it is fsynced here before it is named
-                with ia_path.open("rb") as written:
-                    os.fsync(written.fileno())
-                ia_path.replace(output_path)
-                downloaded += 1
-            else:
-                logger.warning("Expected file not found after download: %s", ia_path)
-
-        except OSError as e:  # requests' errors, as for get_item above, and the fsync or move
-            logger.error("Download failed for %s: %s", filename, e)
-            if output_path.exists():
-                output_path.unlink()
+    downloaded = sum(_download_one(item, identifier, f["name"], output_dir) for f in audio_files)
 
     # Clean up temp directory
     tmp_dir = output_dir / "_tmp_ia"
@@ -155,6 +136,57 @@ def download_item(
 
     logger.info("Downloaded %d files from %s", downloaded, identifier)
     return downloaded
+
+
+def _download_one(item: Any, identifier: str, filename: str, output_dir: Path) -> bool:
+    """Download one listed file of an item to a flat name in output_dir.
+
+    Args:
+        item: The internetarchive Item the file belongs to.
+        identifier: The item's identifier.
+        filename: The file's name in the item's listing.
+        output_dir: Directory the file is saved in.
+
+    Returns:
+        True if the file is in output_dir afterwards, including when it already was.
+    """
+    # The library joins the listed name to its folder without normalising it
+    if not _stays_inside(filename):
+        logger.warning("Skipping a file with an unsafe name in %s: %r", identifier, filename)
+        return False
+    # Flatten nested paths and prefix with identifier for uniqueness
+    safe_name = f"{identifier}__{filename}".replace("/", "_")
+    output_path = output_dir / safe_name
+
+    if output_path.exists():
+        logger.debug("Skipping (exists): %s", safe_name)
+        return True
+
+    try:
+        logger.info("Downloading: %s", safe_name)
+        item.download(
+            files=[filename],
+            destdir=str(output_dir / "_tmp_ia"),
+            no_directory=False,
+            retries=3,
+        )
+
+        # Move from IA's nested structure to flat output
+        ia_path = output_dir / "_tmp_ia" / identifier / filename
+        if not ia_path.exists():
+            logger.warning("Expected file not found after download: %s", ia_path)
+            return False
+        # The library writes the file itself, so it is fsynced here before it is named
+        with ia_path.open("rb") as written:
+            os.fsync(written.fileno())
+        ia_path.replace(output_path)
+        return True
+
+    except OSError as e:  # requests' errors, as for get_item above, and the fsync or move
+        logger.error("Download failed for %s: %s", filename, e)
+        if output_path.exists():
+            output_path.unlink()
+        return False
 
 
 def search_and_download(
@@ -302,10 +334,17 @@ def acquire_from_manifest(
             logger.warning("Skipping non-HTTP URL: %s", url)
             continue
         raw_filename = entry.get("filename", Path(url).name)
+        if not isinstance(raw_filename, str):
+            logger.warning("Skipping manifest entry whose filename is not text: %s", entry)
+            continue
 
         # Sanitize filename to prevent path traversal
         filename = raw_filename.replace("/", "_").replace("\\", "_")
         filename = Path(filename).name  # strip any remaining directory components
+        if not filename:
+            # '.' and '' leave no name, and would name output_dir itself
+            logger.warning("Skipping manifest entry with no file name: %s", url)
+            continue
 
         # Apply format filter
         if formats and Path(filename).suffix.lower() not in formats:

@@ -35,15 +35,22 @@ def _failing_fsync(fd: int) -> None:
 
 
 class _FakeItem:
-    """Stands in for an internetarchive Item holding one FLAC file."""
+    """Stands in for an internetarchive Item, by default holding one FLAC file."""
 
-    def __init__(self, download_error: BaseException | None = None) -> None:
-        self.files = [{"name": "song.flac"}]
+    def __init__(
+        self, download_error: BaseException | None = None, names: tuple[str, ...] = ("song.flac",)
+    ) -> None:
+        self.files = [{"name": name} for name in names]
         self.metadata: dict[str, str] = {}
         self._download_error = download_error
+        self.requested: list[str] = []
 
     def download(self, files: list[str], destdir: str, **kwargs: object) -> None:
-        """Write each named file where the library puts it: destdir/identifier/name."""
+        """Write each named file where the library puts it: destdir/identifier/name.
+
+        Like internetarchive 5.11.1, it joins the name without normalising it.
+        """
+        self.requested.extend(files)
         if self._download_error is not None:
             raise self._download_error
         for name in files:
@@ -124,6 +131,60 @@ class TestDownloadItem:
         with pytest.raises(MemoryError):
             download_item("item", tmp_path / "output")
 
+    @pytest.mark.parametrize(
+        "name", ["../../../escaped.flac", "{tmp}/absolute.flac", "disc1/../../../escaped.flac"]
+    )
+    def test_a_listed_name_that_leaves_the_download_folder_is_not_downloaded(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        caplog: pytest.LogCaptureFixture,
+        name: str,
+    ) -> None:
+        """The library joins a listed name to its folder as is, so such a name is never passed on."""
+        output_dir = tmp_path / "output"
+        # An absolute name points inside this test's folder, so a failing run writes nowhere else
+        item = _FakeItem(names=(name.format(tmp=tmp_path),))
+        monkeypatch.setattr("dataset.acquire.ia.get_item", lambda identifier: item)
+
+        with caplog.at_level(logging.WARNING):
+            count = download_item("item", output_dir)
+
+        assert count == 0
+        assert item.requested == []
+        assert list(output_dir.iterdir()) == []
+        assert any("unsafe name" in r.getMessage() for r in caplog.records)
+
+    def test_a_nested_listed_name_is_still_downloaded_under_a_flat_name(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A name inside a folder of the item stays allowed; it is flattened as before."""
+        output_dir = tmp_path / "output"
+        item = _FakeItem(names=("disc1/track.flac",))
+        monkeypatch.setattr("dataset.acquire.ia.get_item", lambda identifier: item)
+
+        count = download_item("item", output_dir)
+
+        assert count == 1
+        assert item.requested == ["disc1/track.flac"]
+        assert [p.name for p in output_dir.iterdir()] == ["item__disc1_track.flac"]
+
+    @pytest.mark.parametrize("identifier", ["../item", "a/b", "..", ""])
+    def test_an_identifier_that_is_not_one_name_is_refused(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, identifier: str
+    ) -> None:
+        """The identifier becomes a folder under the download folder, so it must be one name."""
+        output_dir = tmp_path / "output"
+        fetched: list[str] = []
+        monkeypatch.setattr(
+            "dataset.acquire.ia.get_item", lambda ident: fetched.append(ident) or _FakeItem()
+        )
+
+        count = download_item(identifier, output_dir)
+
+        assert count == 0
+        assert fetched == []
+
 
 class TestSearchAndDownload:
     """Tests for search_and_download."""
@@ -158,6 +219,45 @@ class TestAcquireFromManifest:
 
         assert count == 1
         assert (output_dir / "song.wav").exists()
+
+    def test_a_filename_that_is_not_text_is_skipped_and_the_rest_still_downloads(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """A number as the filename used to stop the whole run with AttributeError."""
+        manifest = _make_manifest(
+            tmp_path,
+            [
+                {"url": "https://example.com/a.wav", "filename": 123},
+                {"url": "https://example.com/b.wav", "filename": "b.wav"},
+            ],
+        )
+        output_dir = tmp_path / "output"
+        output_dir.mkdir()
+
+        with patch("urllib.request.urlopen", _fake_urlopen()), caplog.at_level(logging.WARNING):
+            count = acquire_from_manifest(manifest, output_dir)
+
+        assert count == 1
+        assert [p.name for p in output_dir.iterdir()] == ["b.wav"]
+        assert any("filename" in r.getMessage() for r in caplog.records)
+
+    @pytest.mark.parametrize("filename", [".", ""])
+    def test_a_filename_with_no_name_left_is_skipped_not_counted(
+        self, tmp_path: Path, filename: str
+    ) -> None:
+        """'.' or '' named the output folder itself, which exists, so it was counted as done."""
+        manifest = _make_manifest(
+            tmp_path, [{"url": "https://example.com/a.wav", "filename": filename}]
+        )
+        output_dir = tmp_path / "output"
+        output_dir.mkdir()
+        urlopen = _fake_urlopen()
+
+        with patch("urllib.request.urlopen", urlopen):
+            count = acquire_from_manifest(manifest, output_dir)
+
+        assert count == 0
+        urlopen.assert_not_called()
 
     def test_path_traversal_filename_cannot_escape_output_dir(self, tmp_path: Path) -> None:
         """Manifest filename with path traversal components cannot write outside output_dir.
