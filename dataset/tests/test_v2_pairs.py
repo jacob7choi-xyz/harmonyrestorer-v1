@@ -601,3 +601,20 @@ class TestVerify:
         (generated.root / pairs.SYNTHETIC / "link.jsonl").symlink_to(target)
         with pytest.raises(pairs.PairGenerationError, match="symbolic link"):
             pairs.verify(generated.root, _run_sha256(generated))
+
+
+class TestFrameGeometry:
+    """Training frames have the shape the backend feeds the model at inference."""
+
+    def test_frame_length_matches_the_backend_chunking(self) -> None:
+        """Both files define 32,000 samples, and nothing else ties them together."""
+        from app.models.chunking import FRAME_LEN
+
+        assert pairs.FRAME_LEN == FRAME_LEN
+
+    def test_sample_rate_matches_the_opgan_input_rate(self) -> None:
+        """The pairs are cut at the rate the OpGAN engine decodes uploads to."""
+        from app.config import DenoiserEngine
+        from app.services.engines import input_sample_rate
+
+        assert input_sample_rate(DenoiserEngine.OPGAN) == pairs.RATE
