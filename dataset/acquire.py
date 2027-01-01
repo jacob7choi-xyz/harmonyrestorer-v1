@@ -25,7 +25,7 @@ import argparse
 import json
 import logging
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any
 
 import internetarchive as ia
@@ -42,6 +42,17 @@ _AUDIO_EXTENSIONS = {".mp3", ".flac", ".wav", ".ogg"}
 _DEFAULT_COLLECTIONS = [
     "MusopenCollectionAsFlac",
 ]
+
+
+def _is_one_name(name: str) -> bool:
+    """True if name is one path component: no separator, and not '', '.' or '..'."""
+    return name not in ("", ".", "..") and "/" not in name and "\\" not in name
+
+
+def _stays_inside(name: str) -> bool:
+    """True if a relative name joined to a folder stays in it: not absolute, no '..' part."""
+    path = PurePosixPath(name)
+    return bool(name) and not path.is_absolute() and ".." not in path.parts and "\\" not in name
 
 
 def download_item(
@@ -65,6 +76,10 @@ def download_item(
     Returns:
         Number of files successfully downloaded.
     """
+    # The identifier names a folder under the download folder, so it must be one name
+    if not _is_one_name(identifier):
+        logger.error("Refusing item identifier %r: it must be a single name", identifier)
+        return 0
     if formats is None:
         formats = _AUDIO_EXTENSIONS
 
@@ -135,6 +150,10 @@ def _download_one(item: Any, identifier: str, filename: str, output_dir: Path) -
     Returns:
         True if the file is in output_dir afterwards, including when it already was.
     """
+    # The library joins the listed name to its folder without normalising it
+    if not _stays_inside(filename):
+        logger.warning("Skipping a file with an unsafe name in %s: %r", identifier, filename)
+        return False
     # Flatten nested paths and prefix with identifier for uniqueness
     safe_name = f"{identifier}__{filename}".replace("/", "_")
     output_path = output_dir / safe_name
