@@ -2,6 +2,8 @@
 
 This document fixes, before anything runs, two descriptive measurements of the served OpGAN checkpoint (v1) on real 78 rpm transfers, and how each result will be read. The code is `benchmark/measurements/v1_real_78.py`.
 
+> **Note:** Amended on 2027-01-01, before any code ran on these transfers: the input contrast was added to M1 and to the reading of its first pattern, because on acoustic-era sides band 6 in the loud frames may hold mostly surface noise, and the sentence on full scale under M2 was corrected to what a 16-bit input allows. The first version is commit `3ea82c3`.
+
 > **Note:** No v1 output on these transfers had been measured by this project's code when this document was written on 2027-01-01. The commit that adds this file is the timestamp for that claim. Study 2's listening pages were built from v1 output on the same sides, and the author's unscored dry runs listened to excerpts of them; no figure was computed from them.
 
 ## Why
@@ -37,7 +39,9 @@ The input `x` of a side is the mono signal `load_mono` returns from the decoded 
 
 A frame in which `x` or `y` has no energy in the whole frame or in a band has no ratio; it is left out and counted, rather than stopping the run, because real transfers can hold digital silence.
 
-Frames are ranked by the RMS of `x`. The **loud** frames are the top quarter of a side's frames and the **quiet** frames the bottom quarter, each rounded down, at least one frame each. For each side, the mean of each statistic is reported over all frames, the loud frames and the quiet frames. Across sides, the mean and the range (lowest and highest side) are reported. With 10 sides and no clean reference, these figures are descriptive, and no interval is computed.
+For each frame, the input's own energy in each band is also kept: the sum of the squared STFT magnitudes of `x` over the band's bins.
+
+Frames are ranked by the RMS of `x`. The **loud** frames are the top quarter of a side's frames and the **quiet** frames the bottom quarter, each rounded down, at least one frame each. For each side, the mean of each statistic is reported over all frames, the loud frames and the quiet frames. The **input contrast** of a band is the input's mean band energy over the loud frames divided by its mean over the quiet frames, in dB. Where a band carries music, its level follows the music's loudness and the contrast is well above 0 dB; where it carries mostly surface noise, whose level does not follow the music, the contrast is near 0 dB. Across sides, the mean and the range (lowest and highest side) are reported. With 10 sides and no clean reference, these figures are descriptive, and no interval is computed.
 
 ### How M1 will be read
 
@@ -45,14 +49,14 @@ These readings are fixed now. Each is consistent with what it names on these 10 
 
 | Pattern, in the mean over sides | What it would be consistent with |
 |---|---|
-| In the loud frames, band 6's energy ratio is at least 3 dB more negative than every one of bands 1 to 5 | v1 removes more from 4 to 8 kHz than from the rest of the spectrum in music passages, which fits the "muffled" remark |
+| In the loud frames, band 6's energy ratio is at least 3 dB more negative than every one of bands 1 to 5 | v1 removes more from 4 to 8 kHz than from the rest of the spectrum in loud passages. Read with band 6's input contrast: at 3 dB or more, band 6 carries music on these sides and the pattern fits the "muffled" remark; below 3 dB, band 6 carries mostly surface noise and the pattern fits the removal of that noise, not muffling |
 | Band 6's energy ratio in the loud frames lies within 1 dB of its value in the quiet frames | v1 removes about as much above 4 kHz where the music is loud as where it is quiet |
 | Band 6's energy ratio in the loud frames is at least 3 dB less negative than in the quiet frames | v1 removes less above 4 kHz where the music is loud |
 | Any band's energy ratio is positive in the mean over sides | v1 adds energy in that band |
 
 A pattern that matches none of these is reported as it is.
 
-**Limit.** A real transfer has no clean reference. M1 shows what v1 removes or adds relative to its input; it cannot say whether what it removed was surface noise or music. The quiet frames are the quietest passages of the music, not noise alone.
+**Limit.** A real transfer has no clean reference. M1 shows what v1 removes or adds relative to its input; it cannot say whether what it removed was surface noise or music, and the input contrast only indicates which of the two a band mostly holds. The quiet frames may include the start or end of a side, where there is surface noise alone. All 10 sides were recorded between 1911 and 1922, before electrical recording came into general use (background, not checked here), so little music may lie above 4 kHz. The STFT window leaks some energy from just below 4 kHz into band 6's lowest bins, which raises band 6's contrast when the music is loud just below 4 kHz.
 
 ## M2: input level
 
@@ -67,7 +71,7 @@ Each output is divided by its gain. The output at the training level is the refe
 - the SI-SNR of that level's output against `r`, with protocol v14's SI-SNR settings, in dB; a model whose output only scales with its input would give the settings' cap;
 - the band energy ratio of that output against `r`, per band, over the whole side.
 
-A gain that would put a sample beyond full scale is not applied; it is recorded, and that level is left out for that side.
+No level puts a sample beyond full scale: the highest is the training level's peak of 0.95 or the side's own, whichever is higher, and the side's own peak comes from a 16-bit file. A side whose peak is zero has no gain to the training level and stops the run.
 
 ### How M2 will be read
 
