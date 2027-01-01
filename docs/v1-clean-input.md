@@ -60,3 +60,38 @@ The catch answers are reported beside the result and do not change it.
 - Clean input is the simplest case. Real uploads also carry noise, and real 78 rpm transfers are band-limited; study 2's unscored dry run on real 78 transfers is the only listening on those so far.
 - Part A's metrics are signal-level; they do not say what is audible.
 - Part A's UVR runs one 2-second frame at a time at 16 kHz mono, which the README notes is likely outside the setting UVR was designed for; the site would run it on whole uploads. The Dockerfile does not copy a UVR model file into the image (read on 2026-11-26), so whether the live function can run UVR was not checked.
+
+## Result
+
+> **Note:** This section was added on 2027-01-01. It records the two runs below and changes nothing fixed above. Every figure is read from the result files named here, which are not tracked.
+
+### Part A
+
+Part A wrote `data/clean_input_1/clean_input.json` (SHA-256 `52d0fe2a723d2c721a606a9b1468d128b014bbf0425e67261446a45cb9b50d16`) at 23:20 UTC on 2026-11-26, three minutes after the merge of this document (`6bcc706`). It measured all 6 recordings. Each figure is the mean over recordings, with the recording bootstrap's 95% interval in parentheses; SI-SNR and LSD are in dB.
+
+| System | SI-SNR | Shift-tolerant SI-SNR | LSD |
+|---|---|---|---|
+| v1 | 17.73 (17.32 to 18.14) | 19.40 (18.98 to 19.82) | 11.31 (10.78 to 11.97) |
+| UVR-DeNoise | 39.95 (34.79 to 43.46) | 39.95 (34.79 to 43.46) | 9.01 (8.43 to 9.71) |
+| v1 minus UVR-DeNoise | -22.22 (-25.57 to -17.27) | -20.54 (-23.92 to -15.59) | 2.30 (1.40 to 3.27) |
+
+Per recording, v1's SI-SNR lies between 16.99 and 18.25 dB and its LSD between 10.51 and 12.79. UVR-DeNoise's SI-SNR lies between 27.24 dB (Scherzo no. 2, Op. 31) and 44.30 dB. The interval of v1's SI-SNR minus UVR-DeNoise's lies below zero and the interval of its LSD minus UVR-DeNoise's lies above zero, so Part A's condition for considering UVR-DeNoise is met; the rule applies that condition only when `original` is preferred in at least 10 scored trials, which Part B decides. On this clean audio, v1 changes its input more than UVR-DeNoise does, by both measures.
+
+### Part B
+
+The listener's answers were sent in chat and written to `data/clean_input_answers_1.json` (SHA-256 `0b4991f0f1ed5241f3edf6d70eaa105bf3968e824832676069874d771fcf91b5`) before the key was opened, and were scored into `data/clean_input_listen_1_result/clean_input_listen.json` (SHA-256 `111a01ecada5399ed70e89f9a19bf46c9350a589a16fde1a78ae3ac47c9c753a`), both at 00:10 UTC on 2026-12-20.
+
+| Scored trials | Count |
+|---|---|
+| `original` preferred | 2 |
+| `opgan` preferred | 0 |
+| No preference | 10 |
+
+`original` was preferred in trials 3 and 4. On trial 4 the listener remarked that one side was clearer and the other a bit more muffled. Trial 1 was first answered A with the remark "hardly any difference" and changed to N by the listener before trial 2. Both catch trials, 8 and 12, were answered N, which is correct for identical sides.
+
+`original` was preferred in 2 of the 12 scored trials, below the rule's 10, so the decision is `input_not_preferred`: no change to the live site was proposed from this check, and model v2's work went ahead. Its outcome is recorded in `docs/model-v2-evaluation.md`.
+
+### What it does and does not show
+
+- v1 changes clean, full-band 16 kHz piano audio measurably (Part A), and in this check its one listener, who built v1, preferred the untouched excerpt in 2 of 12 trials, v1 in none, and answered no preference in the other 10.
+- It says nothing about listeners in general, about instruments other than solo piano, or about noisy or band-limited input such as real 78 rpm transfers. The limits above apply unchanged.
