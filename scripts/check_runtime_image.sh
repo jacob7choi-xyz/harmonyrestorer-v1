@@ -31,10 +31,10 @@ cleanup() {
 }
 trap cleanup EXIT
 
-# The server's own log, without the requests this script made, which would bury it
+# The end of the server's log; the image writes no access lines (Dockerfile CMD)
 fail() {
   printf 'FAILED: %s\n' "$1"
-  docker logs "$CONTAINER" 2>&1 | grep -v '"GET /' | tail -n 50 || true
+  docker logs "$CONTAINER" 2>&1 | tail -n 50 || true
   exit 1
 }
 
