@@ -14,7 +14,8 @@ from app.services.upload_grants import (
     UploadTooLargeError,
 )
 
-from tests.test_denoise import SMALL_WAV, _job_counts
+from tests.conftest import _clear_job_store
+from tests.test_denoise import SMALL_WAV, _add_completed_job, _job_counts
 
 GRANT_PATH = "/api/v1/uploads"
 
@@ -184,6 +185,42 @@ def test_busy_admission_keeps_the_object_for_a_retry(
     retried = _start(client, upload_id)
     assert retried.status_code == 200
     assert retried.json()["status"] == "completed"
+
+
+@pytest.mark.parametrize(
+    ("max_total_jobs", "existing_client", "status", "detail"),
+    [
+        (10, "testclient", 429, "Too many active jobs"),
+        (1, "other-client", 503, "Server is busy"),
+    ],
+    ids=["client_at_its_cap", "server_full"],
+)
+def test_a_job_cap_refusal_keeps_the_object_for_a_retry(  # type: ignore[no-untyped-def]
+    client,
+    grants: FakeUploadGrants,
+    mock_decode,
+    monkeypatch,
+    max_total_jobs,
+    existing_client,
+    status,
+    detail,
+) -> None:
+    """The caps are checked before the object is fetched, so a refusal leaves it in place."""
+    monkeypatch.setattr(settings, "max_total_jobs", max_total_jobs)
+    monkeypatch.setattr(settings, "max_jobs_per_ip", 1)
+    _clear_job_store(app)
+    _add_completed_job("existing", existing_client)
+    upload_id = str(uuid.uuid4())
+    grants.put(upload_id, SMALL_WAV)
+
+    r = _start(client, upload_id)
+
+    assert r.status_code == status
+    assert detail in r.json()["detail"]
+    assert grants.deleted == []
+    assert upload_id in grants.objects
+    mock_decode.assert_not_called()
+    assert _job_counts() == {"completed": 1}
 
 
 def test_full_budget_keeps_the_object(client, grants: FakeUploadGrants, monkeypatch) -> None:  # type: ignore[no-untyped-def]
