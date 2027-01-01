@@ -334,10 +334,17 @@ def acquire_from_manifest(
             logger.warning("Skipping non-HTTP URL: %s", url)
             continue
         raw_filename = entry.get("filename", Path(url).name)
+        if not isinstance(raw_filename, str):
+            logger.warning("Skipping manifest entry whose filename is not text: %s", entry)
+            continue
 
         # Sanitize filename to prevent path traversal
         filename = raw_filename.replace("/", "_").replace("\\", "_")
         filename = Path(filename).name  # strip any remaining directory components
+        if not filename:
+            # '.' and '' leave no name, and would name output_dir itself
+            logger.warning("Skipping manifest entry with no file name: %s", url)
+            continue
 
         # Apply format filter
         if formats and Path(filename).suffix.lower() not in formats:

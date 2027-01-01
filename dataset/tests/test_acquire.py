@@ -220,6 +220,45 @@ class TestAcquireFromManifest:
         assert count == 1
         assert (output_dir / "song.wav").exists()
 
+    def test_a_filename_that_is_not_text_is_skipped_and_the_rest_still_downloads(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """A number as the filename used to stop the whole run with AttributeError."""
+        manifest = _make_manifest(
+            tmp_path,
+            [
+                {"url": "https://example.com/a.wav", "filename": 123},
+                {"url": "https://example.com/b.wav", "filename": "b.wav"},
+            ],
+        )
+        output_dir = tmp_path / "output"
+        output_dir.mkdir()
+
+        with patch("urllib.request.urlopen", _fake_urlopen()), caplog.at_level(logging.WARNING):
+            count = acquire_from_manifest(manifest, output_dir)
+
+        assert count == 1
+        assert [p.name for p in output_dir.iterdir()] == ["b.wav"]
+        assert any("filename" in r.getMessage() for r in caplog.records)
+
+    @pytest.mark.parametrize("filename", [".", ""])
+    def test_a_filename_with_no_name_left_is_skipped_not_counted(
+        self, tmp_path: Path, filename: str
+    ) -> None:
+        """'.' or '' named the output folder itself, which exists, so it was counted as done."""
+        manifest = _make_manifest(
+            tmp_path, [{"url": "https://example.com/a.wav", "filename": filename}]
+        )
+        output_dir = tmp_path / "output"
+        output_dir.mkdir()
+        urlopen = _fake_urlopen()
+
+        with patch("urllib.request.urlopen", urlopen):
+            count = acquire_from_manifest(manifest, output_dir)
+
+        assert count == 0
+        urlopen.assert_not_called()
+
     def test_path_traversal_filename_cannot_escape_output_dir(self, tmp_path: Path) -> None:
         """Manifest filename with path traversal components cannot write outside output_dir.
 
