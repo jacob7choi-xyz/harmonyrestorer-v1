@@ -1,6 +1,6 @@
 # ADR-009: Deploy Stage 1 of the Backend as One AWS Lambda Function
 
-**Date:** 2026-10-29, rewritten 2026-11-05, amended 2026-11-05 after the account's limits and the cost of data transfer were checked, amended 2026-11-07 with the precondition results from the first deployment, amended 2026-11-08 with the CI deploy, the startup measurements and corrections, accepted 2026-11-08, amended 2026-12-31 with lower job caps and upload limit (decision 9; Job caps and the kill switch)
+**Date:** 2026-10-29, rewritten 2026-11-05, amended 2026-11-05 after the account's limits and the cost of data transfer were checked, amended 2026-11-07 with the precondition results from the first deployment, amended 2026-11-08 with the CI deploy, the startup measurements and corrections, accepted 2026-11-08, amended 2026-12-31 with lower job caps and upload limit (decision 9; Job caps and the kill switch), amended 2027-01-01 (UTC) with the job caps checked before the decode (Job caps and the kill switch)
 
 **Status:** accepted
 
@@ -17,7 +17,7 @@ Read at commit `8eb0acb`.
 - The image runs one uvicorn worker (`Dockerfile:117`), so a container serves its requests in one process.
 - Job records and request counts are kept in the process's memory (`backend/app/services/job_store.py`, `backend/app/services/rate_limit.py`), and result files on the container's disk (`backend/app/services/file_store.py`). These are the only adapters.
 - Inference admission allows `INFERENCE_CONCURRENCY` inferences at once per process, 1 by default, and an upload that finds no free slot gets 503 (`backend/app/routes/denoise.py:44`, `:271-277`). Transcoding has its own slot (`backend/app/services/transcode.py:32`).
-- The upload request waits for inference to finish before it replies (`backend/app/routes/denoise.py:447`).
+- The upload request waits for inference to finish before it replies (`backend/app/routes/denoise.py:466`).
 - Uploads and results are written under `UPLOAD_DIR` and `PROCESSED_DIR`, which default to `backend/uploads` and `backend/processed` (`backend/app/config.py:92-93`).
 - A cleanup loop started in the app's lifespan removes COMPLETED and FAILED jobs past `JOB_TTL_SECONDS`, with their files (`backend/app/main.py:59-70`, `:110`). It runs only while the process runs.
 - The per-IP job cap counts COMPLETED jobs until they expire (`backend/app/services/job_store.py:22-24`). With the defaults, `MAX_JOBS_PER_IP=3` and `JOB_TTL_SECONDS=3600` (`backend/app/config.py:205`, `:196`), one client identity can start three uploads an hour. `MAX_TOTAL_JOBS` defaults to 100 (`:202`).
@@ -160,11 +160,11 @@ Measured on 2026-12-31 (UTC) on version 20, from the function's `REPORT` lines a
 From the code:
 
 - QUEUED, PROCESSING and COMPLETED jobs count toward both caps (`backend/app/services/job_store.py:22-24`). A completed job counts until the cleanup loop removes it, `JOB_TTL_SECONDS` after completion plus up to one `CLEANUP_INTERVAL_SECONDS` of 300 s (`backend/app/main.py:59-70`), so one slot starts at most about three jobs an hour.
-- An upload is decoded before the job caps are checked (`backend/app/routes/denoise.py:412-431`), so an upload refused by a cap, or one longer than the duration cap, still costs a decode. The rate limit is checked first (`backend/app/middleware.py:70-88`) and counts every request it lets through, whatever the route then replies.
+- The job caps are checked before an upload is decoded (`backend/app/routes/denoise.py:431`, before the decode at `:449`), so an upload refused by a cap costs no decode, and a granted upload is not yet fetched. `create` checks the caps again when it records the job (`:450`), because another job can take the last place during the decode. An upload longer than the duration cap still costs a decode up to that cap. Until 2027-01-01 (UTC) the decode came first, so an upload refused by a cap also cost one. The rate limit is checked first (`backend/app/middleware.py:70-88`) and counts every request it lets through, whatever the route then replies.
 
 By arithmetic from these figures, not measured: with the earlier caps, the global cap of 24 allowed about 70 jobs, or 25 to 36 minutes, in an hour, and the upload limit let one client make about 600 decodes an hour, about 17 minutes at 1.7 s each. Either could pass the 15-minute threshold. With the caps in decision 9, the global cap allows at most about 18 jobs, or 6 to 9 minutes, in an hour, and one client at most 30 uploads, its jobs included, or under a minute of decoding.
 
-These limits do not stop several clients together from passing the threshold. By the same arithmetic, a full job cap and about seven clients each sending refused uploads at their limit could pass it. Status requests are not rate limited, and at about 3 ms of `Duration` each, a flood of them could pass it on its own. The caps and counters are kept in the process's memory and start again when Lambda replaces the environment. A job that fails during inference frees its slot at once; how long such a job runs was not measured.
+These limits do not stop several clients together from passing the threshold. By the same arithmetic, a full job cap and about seven clients each sending uploads longer than the duration cap at their limit could pass it. Status requests are not rate limited, and at about 3 ms of `Duration` each, a flood of them could pass it on its own. The caps and counters are kept in the process's memory and start again when Lambda replaces the environment. A job that fails during inference frees its slot at once; how long such a job runs was not measured.
 
 ### Work
 

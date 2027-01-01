@@ -1,6 +1,6 @@
 # ADR-010: Ports for Job State, Files, Rate Limits and Dispatch
 
-**Date:** 2026-11-03
+**Date:** 2026-11-03, amended 2027-01-01 (UTC) with `ensure_capacity`
 
 **Status:** accepted
 
@@ -81,7 +81,7 @@ Tests that reach into the current private state are expected to change to use th
 
 ### 3. Rules every adapter follows
 
-- **Caps are enforced atomically on create.** Creating a job checks the global and per-IP caps and inserts the record as one atomic step. How a cloud adapter achieves this is decided in that adapter's ADR. An adapter that cannot do it does not satisfy the port.
+- **Caps are enforced atomically on create.** Creating a job checks the global and per-IP caps and inserts the record as one atomic step. How a cloud adapter achieves this is decided in that adapter's ADR. An adapter that cannot do it does not satisfy the port. The port also has `ensure_capacity`, an early check that adds nothing and reserves no place, so that a request over a cap is refused before it does any work (added 2027-01-01, UTC); it does not replace the check in create.
 - **State changes are conditional.** A change names the state it expects, for example QUEUED to PROCESSING, and fails if the record is in another state. A job moves to PROCESSING at most once, and processing must be safe to repeat after a failure.
 - **Expiry is computed, not observed.** A job counts as expired from its timestamps and the configured TTL. Reads treat an expired job as absent, whether or not it has been deleted. Physical deletion is cleanup and may happen later. For the local adapter this changes one edge case: today `get_job` does not check the TTL (`jobs.py:126-129`), so a job past its TTL is still served until the next cleanup pass, up to 300 s later by default; under this rule it is treated as absent once more than the TTL has passed since it finished.
 - **Downloads are bounded by time.** When a `FileStore` serves results through download grants, the app no longer streams the file, and the in-memory download guard no longer applies. A grant is issued only if it expires before the job does. Files are deleted only after their job expires, so a grant is never valid after its file may have been deleted. A `FileStore` that streams results from local disk, as the first local adapter does, keeps the download guard; only an adapter that issues grants removes it.
