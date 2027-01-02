@@ -74,6 +74,53 @@ class FileStoreContract:
 
         assert file_store.result_path(other).read_bytes() == b"RIFF other"
 
+    def test_put_original_moves_the_file_in(self, file_store: FileStore, scratch_dir: Path) -> None:
+        """After put_original, the original holds the source's bytes and the source is gone."""
+        source = _source(scratch_dir, b"RIFF original audio")
+
+        file_store.put_original(_JOB, source)
+
+        assert file_store.original_path(_JOB).read_bytes() == b"RIFF original audio"
+        assert not source.exists()
+
+    def test_a_job_without_an_original_has_no_file(self, file_store: FileStore) -> None:
+        """original_path for a job that has no original points at nothing."""
+        assert not file_store.original_path(_JOB).exists()
+
+    def test_delete_results_removes_the_original_with_the_result(
+        self, file_store: FileStore, scratch_dir: Path
+    ) -> None:
+        """The original is the user's audio, so it must not outlive the job's result."""
+        file_store.put_result(_JOB, _source(scratch_dir))
+        file_store.put_original(_JOB, _source(scratch_dir, b"RIFF original"))
+
+        file_store.delete_results(_JOB)
+
+        assert not file_store.result_path(_JOB).exists()
+        assert not file_store.original_path(_JOB).exists()
+
+    def test_delete_results_removes_an_original_stored_alone(
+        self, file_store: FileStore, scratch_dir: Path
+    ) -> None:
+        """A job that failed after its original was stored still has it removed."""
+        file_store.put_original(_JOB, _source(scratch_dir, b"RIFF original"))
+
+        file_store.delete_results(_JOB)
+
+        assert not file_store.original_path(_JOB).exists()
+
+    def test_delete_results_leaves_another_jobs_original_alone(
+        self, file_store: FileStore, scratch_dir: Path
+    ) -> None:
+        """Deleting one job's files keeps another job's original."""
+        other = str(uuid.uuid4())
+        file_store.put_original(_JOB, _source(scratch_dir))
+        file_store.put_original(other, _source(scratch_dir, b"RIFF other original"))
+
+        file_store.delete_results(_JOB)
+
+        assert file_store.original_path(other).read_bytes() == b"RIFF other original"
+
     @pytest.mark.parametrize(
         "job_id",
         [
@@ -96,5 +143,9 @@ class FileStoreContract:
             file_store.result_path(job_id)
         with pytest.raises(ValueError):
             file_store.delete_results(job_id)
+        with pytest.raises(ValueError):
+            file_store.put_original(job_id, source)
+        with pytest.raises(ValueError):
+            file_store.original_path(job_id)
 
         assert source.exists()

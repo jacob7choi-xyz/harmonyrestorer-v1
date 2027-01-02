@@ -10,7 +10,11 @@ from app.config import FileStoreBackend, settings
 
 
 class FileStore(Protocol):
-    """Keeps each job's result WAV and its cached download conversions (ADR 010).
+    """Keeps each job's result WAV, its original and its cached conversions (ADR 010).
+
+    The original is the job's input as the engine read it, kept so the result can
+    be blended with it. It is the user's audio, so it lives exactly as long as the
+    result: delete_results removes both.
 
     The methods are synchronous and may block. The work that produces and
     reads these files (the denoiser, ffmpeg) takes local paths and runs in
@@ -38,8 +42,19 @@ class FileStore(Protocol):
         """
         ...
 
+    def put_original(self, job_id: str, source: Path) -> None:
+        """Move the WAV at *source* in as the job's original.
+
+        *source* no longer exists afterwards.
+        """
+        ...
+
+    def original_path(self, job_id: str) -> Path:
+        """Return the local path of the job's original WAV, which may not exist."""
+        ...
+
     def delete_results(self, job_id: str) -> None:
-        """Remove the job's result and any cached conversions. Safe to repeat.
+        """Remove the job's result, its original and any cached conversions. Safe to repeat.
 
         Raises:
             OSError: If a file exists but cannot be removed.
@@ -60,8 +75,9 @@ class LocalFileStore:
     """Result files kept in one directory on this instance's disk.
 
     The result is named {job_id}_denoised.wav, and cached conversions sit
-    beside it as {job_id}_denoised.{format}. The artifact byte budget scans
-    this directory, so the root must be one the budget covers.
+    beside it as {job_id}_denoised.{format}. The original is
+    {job_id}_original.wav, a name no conversion can take. The artifact byte
+    budget scans this directory, so the root must be one the budget covers.
     """
 
     def __init__(self, root: Path) -> None:
@@ -84,9 +100,21 @@ class LocalFileStore:
         """Return the path of the job's result WAV, which may not exist."""
         return self._root / f"{_checked_job_id(job_id)}_denoised.wav"
 
+    def put_original(self, job_id: str, source: Path) -> None:
+        """Move *source* in as the job's original, by a rename within the root."""
+        source.replace(self.original_path(job_id))
+
+    def original_path(self, job_id: str) -> Path:
+        """Return the path of the job's original WAV, which may not exist."""
+        return self._root / f"{_checked_job_id(job_id)}_original.wav"
+
     def delete_results(self, job_id: str) -> None:
-        """Remove the job's result and any cached conversions. Safe to repeat."""
-        for path in self._root.glob(f"{_checked_job_id(job_id)}_denoised.*"):
+        """Remove the job's result, its original and any cached conversions. Safe to repeat."""
+        checked = _checked_job_id(job_id)
+        # The original first: it is the user's audio, and a result file that cannot be
+        # removed must not keep it on disk
+        self.original_path(checked).unlink(missing_ok=True)
+        for path in self._root.glob(f"{checked}_denoised.*"):
             path.unlink(missing_ok=True)
 
 

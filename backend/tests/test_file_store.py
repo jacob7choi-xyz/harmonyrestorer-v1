@@ -32,6 +32,12 @@ class TestLocalFileStore(FileStoreContract):
 
         assert LocalFileStore(tmp_path).result_path(job_id) == tmp_path / f"{job_id}_denoised.wav"
 
+    def test_original_is_named_for_the_job_in_the_root(self, tmp_path: Path) -> None:
+        """The original is {job_id}_original.wav, a name no cached conversion can take."""
+        job_id = str(uuid.uuid4())
+
+        assert LocalFileStore(tmp_path).original_path(job_id) == tmp_path / f"{job_id}_original.wav"
+
     def test_delete_results_removes_cached_conversions(self, tmp_path: Path) -> None:
         """Conversions cached beside the result are removed with it."""
         job_id = str(uuid.uuid4())
