@@ -81,8 +81,9 @@ class JobManager:
         """Denoise *input_path* into the job's output file. Runs in a worker thread.
 
         Reads and changes no job record; the caller records the outcome. The
-        input file and any intermediate output are removed whether or not
-        this succeeds.
+        engine's original, when it keeps one, is stored with the result. The
+        input file and any intermediate output are removed whether or not this
+        succeeds, and on failure nothing stored for the job is left behind.
 
         Args:
             job_id: The job whose output file is written.
@@ -97,18 +98,43 @@ class JobManager:
         """
         start_time = datetime.now(UTC)
         intermediate_output: Path | None = None
+        original: Path | None = None
         try:
-            intermediate_output = Path(self._get_denoiser().denoise(input_path))
+            denoiser = self._get_denoiser()
+            intermediate_output = Path(denoiser.denoise(input_path))
             processing_time = (datetime.now(UTC) - start_time).total_seconds()
+            original = denoiser.write_original(input_path)
+            if original is not None:
+                files.put_original(job_id, original)
+                # Moved in, and possibly to the same name, so no longer this call's to remove
+                original = None
             files.put_result(job_id, intermediate_output)
+            intermediate_output = None
             return processing_time
+        except BaseException:
+            # An original stored before a failure is the user's audio with no result
+            # to go with it, so it goes too; the failure that got here is re-raised
+            self._remove_stored(files, job_id)
+            raise
         finally:
             input_path.unlink(missing_ok=True)
-            # Invariant: the intermediate output never survives this call.
-            # After put_result this path no longer exists; after any failure
-            # it must not linger, since cleanup removes only stored results
-            if intermediate_output is not None:
-                intermediate_output.unlink(missing_ok=True)
+            # Invariant: no intermediate file survives this call. A file still
+            # named here was not moved in, and cleanup removes only stored files
+            for path in (intermediate_output, original):
+                if path is not None:
+                    path.unlink(missing_ok=True)
+
+    @staticmethod
+    def _remove_stored(files: FileStore, job_id: str) -> None:
+        """Remove whatever was stored for a failed job, logging a removal that fails.
+
+        A failed removal is logged rather than raised, so it cannot replace the
+        failure the caller is already handling.
+        """
+        try:
+            files.delete_results(job_id)
+        except OSError:
+            logger.error("Could not remove the files of failed job %s", job_id, exc_info=True)
 
     async def cleanup_expired(self, store: JobStore, files: FileStore) -> int:
         """Remove finished jobs older than the TTL and delete their output files.

@@ -127,6 +127,17 @@ class DenoiserService:
                 f"UVR stem length {stem_s:.3f}s does not match input length {input_s:.3f}s"
             )
 
+    def write_original(self, input_path: Path) -> None:
+        """Keep no original: how this engine's output lines up with its input is unmeasured.
+
+        Args:
+            input_path: Path to the input audio file.
+
+        Returns:
+            None, so the job stores no original and offers no blend.
+        """
+        logger.debug("No original kept for %s with UVR", input_path.name)
+
     def denoise(self, input_path: Path) -> Path:
         """Run UVR denoising on *input_path* and return the cleaned output path.
 

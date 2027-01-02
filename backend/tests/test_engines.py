@@ -6,11 +6,11 @@ from app.services.engines import input_sample_rate, peak_output_bytes
 
 
 @pytest.mark.parametrize("duration_s", [1, 600])
-def test_opgan_peak_matches_the_previous_fixed_cap(duration_s: int) -> None:
-    """OpGAN keeps the reservation used before engines declared their own:
-    two 16 kHz mono 16-bit WAVs, each with 1024 bytes of header slack."""
-    previous_cap = 2 * (duration_s * 16_000 * 2 + 1024)
-    assert peak_output_bytes(DenoiserEngine.OPGAN, duration_s) == previous_cap
+def test_opgan_peak_covers_the_output_the_result_and_the_original(duration_s: int) -> None:
+    """OpGAN reserves three 16 kHz mono 16-bit WAVs, each with 1024 bytes of header
+    slack: the engine's output, the job's result, and the job's original."""
+    three_wavs = 3 * (duration_s * 16_000 * 2 + 1024)
+    assert peak_output_bytes(DenoiserEngine.OPGAN, duration_s) == three_wavs
 
 
 def test_uvr_peak_covers_the_measured_run() -> None:

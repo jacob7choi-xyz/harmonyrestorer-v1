@@ -86,6 +86,12 @@ OPGAN_CHECKPOINT_SHA256 = (
 # live engine scales each upload to it before inference; a test keeps the two equal.
 OPGAN_TRAINING_PEAK = 0.95
 
+# Samples by which the checkpoint's output leads its input. Measured on 2027-01-02 on 10
+# real 78 rpm transfers (docs/v1-real-78-changes.md): 0.524 to 0.547 across sides in each octave band
+# from 250 Hz to 2 kHz, rising to 0.57 to 0.78 above, so the shift lines up the bands that
+# carry most of the music. The original kept for blending is moved earlier by this much.
+OPGAN_OUTPUT_LEAD_SAMPLES = 0.54
+
 
 class Settings:
     """Central configuration. Override any value via env vars or .env file."""
