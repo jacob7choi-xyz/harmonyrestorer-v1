@@ -81,6 +81,11 @@ OPGAN_CHECKPOINT_SHA256 = (
     "7c47dd70703d3431c363001300ead8d9628a2e69b5e7f0a43fe38a3bfc613a80"  # pragma: allowlist secret
 )
 
+# Peak every training recording was scaled to before it was cut into frames
+# (dataset/preprocess.py, normalize), so it belongs to the checkpoint like its digest. The
+# live engine scales each upload to it before inference; a test keeps the two equal.
+OPGAN_TRAINING_PEAK = 0.95
+
 
 class Settings:
     """Central configuration. Override any value via env vars or .env file."""

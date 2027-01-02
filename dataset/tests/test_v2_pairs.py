@@ -618,3 +618,14 @@ class TestFrameGeometry:
         from app.services.engines import input_sample_rate
 
         assert input_sample_rate(DenoiserEngine.OPGAN) == pairs.RATE
+
+
+def test_the_served_input_peak_is_the_peak_training_scaled_to() -> None:
+    """The live engine scales uploads to the peak preprocess gave every training recording."""
+    import inspect
+
+    from app.config import OPGAN_TRAINING_PEAK
+
+    from dataset.preprocess import normalize
+
+    assert inspect.signature(normalize).parameters["headroom"].default == OPGAN_TRAINING_PEAK
