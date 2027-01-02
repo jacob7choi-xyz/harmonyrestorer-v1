@@ -15,6 +15,13 @@ class JobStatusEnum(StrEnum):
     FAILED = "failed"
 
 
+class DownloadTrack(StrEnum):
+    """Which of a job's files a download serves."""
+
+    RESTORED = "restored"
+    ORIGINAL = "original"
+
+
 class JobStatus(BaseModel):
     """Processing job status returned by status/download endpoints."""
 
