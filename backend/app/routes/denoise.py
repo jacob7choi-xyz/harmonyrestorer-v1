@@ -17,7 +17,7 @@ from starlette.background import BackgroundTask
 
 from app.client_identity import client_identity
 from app.config import settings
-from app.schemas import DenoiseUploadResponse, JobStatus, JobStatusEnum
+from app.schemas import DenoiseUploadResponse, DownloadTrack, JobStatus, JobStatusEnum
 from app.services.admission import InferenceAdmission
 from app.services.artifacts import artifact_budget
 from app.services.audio_decode import (
@@ -522,22 +522,77 @@ async def get_job_status(job_id: str, request: Request) -> JobStatus:
     return job
 
 
-@router.get("/download/{job_id}")
-async def download_audio(job_id: str, request: Request, format: str = Query("wav")) -> FileResponse:
-    """Download restored audio in the requested format.
+_WAV = "wav"
 
-    The restoration is always rendered at 16kHz mono; the format choice
-    changes the container and encoding, not the audio resolution. Non-WAV
-    formats are converted on first request and cached for the job's lifetime.
+
+def _checked_download(track: str, format: str) -> tuple[DownloadTrack, str]:
+    """Return the requested track and format, or refuse the request with 400.
+
+    The format is matched after trimming and lower-casing, as it always has been.
+    The track must be one of the names exactly. The original is kept as WAV only.
     """
-    _validate_job_id(job_id)
     fmt = format.strip().lower()
     if fmt not in DOWNLOAD_FORMATS:
         raise HTTPException(
             status_code=400,
             detail=f"Unsupported format. Choose one of: {', '.join(sorted(DOWNLOAD_FORMATS))}",
         )
+    if track not in {t.value for t in DownloadTrack}:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Unsupported track. Choose one of: {', '.join(sorted(DownloadTrack))}",
+        )
+    if track == DownloadTrack.ORIGINAL and fmt != _WAV:
+        raise HTTPException(status_code=400, detail="The original is available as WAV only")
+    return DownloadTrack(track), fmt
 
+
+async def _serve_path(files: FileStore, job_id: str, track: DownloadTrack, fmt: str) -> Path:
+    """The file to send for the track and format, converting the result if needed.
+
+    Raises:
+        HTTPException: 404 if the file is gone, 503 if no conversion can start,
+            500 if a conversion fails.
+    """
+    path = (
+        files.original_path(job_id)
+        if track == DownloadTrack.ORIGINAL
+        else files.result_path(job_id)
+    )
+    if not path.exists():
+        raise HTTPException(status_code=404, detail="File not found")
+    if track == DownloadTrack.ORIGINAL:
+        return path
+    try:
+        return await run_in_threadpool(transcode_output, path, fmt)
+    except TranscodeBusyError as err:
+        raise HTTPException(
+            status_code=503,
+            detail="Another conversion is in progress. Try again shortly.",
+            headers={"Retry-After": "15"},
+        ) from err
+    except TranscodeError as err:
+        logger.error("Download conversion failed for %s: %s", job_id, err)
+        raise HTTPException(status_code=500, detail="Format conversion failed") from err
+
+
+@router.get("/download/{job_id}")
+async def download_audio(
+    job_id: str,
+    request: Request,
+    format: str = Query(_WAV),
+    track: str = Query(DownloadTrack.RESTORED.value),
+) -> FileResponse:
+    """Download a job's restored audio in the requested format, or its original.
+
+    The restoration is always rendered at 16kHz mono; the format choice
+    changes the container and encoding, not the audio resolution. Non-WAV
+    formats are converted on first request and cached for the job's lifetime.
+    track=original serves the input as the engine read it, lined up with the
+    restoration so the two can be blended, as a WAV only.
+    """
+    _validate_job_id(job_id)
+    chosen, fmt = _checked_download(track, format)
     store: JobStore = request.app.state.job_store
     job = await store.get(job_id)
     if job is None:
@@ -551,26 +606,10 @@ async def download_audio(job_id: str, request: Request, format: str = Query("wav
     job_manager.mark_downloading(job_id)
 
     try:
-        files: FileStore = request.app.state.file_store
-        output_path = files.result_path(job_id)
-        if not output_path.exists():
-            raise HTTPException(status_code=404, detail="File not found")
-
-        try:
-            serve_path = await run_in_threadpool(transcode_output, output_path, fmt)
-        except TranscodeBusyError as err:
-            raise HTTPException(
-                status_code=503,
-                detail="Another conversion is in progress. Try again shortly.",
-                headers={"Retry-After": "15"},
-            ) from err
-        except TranscodeError as err:
-            logger.error("Download conversion failed for %s: %s", job_id, err)
-            raise HTTPException(status_code=500, detail="Format conversion failed") from err
-
+        serve_path = await _serve_path(request.app.state.file_store, job_id, chosen, fmt)
         return FileResponse(
             path=serve_path,
-            filename=f"{job.download_stem}_restored.{fmt}",
+            filename=f"{job.download_stem}_{chosen.value}.{fmt}",
             media_type=DOWNLOAD_FORMATS[fmt],
             background=BackgroundTask(job_manager.unmark_downloading, job_id),
         )

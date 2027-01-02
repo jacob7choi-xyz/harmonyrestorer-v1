@@ -105,7 +105,15 @@ def mock_denoiser(mock_decode):
         output.write_bytes(b"RIFF" + b"\x00" * 100)
         return output
 
+    def fake_write_original(input_path):
+        # The input is named for the job, so this is the stored original's own name: the
+        # job must not remove a file it has already moved in
+        original = settings.processed_dir / f"{input_path.stem}_original.wav"
+        original.write_bytes(b"RIFF" + b"\x01" * 100)
+        return original
+
     denoiser.denoise.side_effect = fake_denoise
+    denoiser.write_original.side_effect = fake_write_original
     job_manager._denoiser = denoiser
     yield denoiser
     job_manager._denoiser = None

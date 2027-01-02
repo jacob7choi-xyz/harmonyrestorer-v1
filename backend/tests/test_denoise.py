@@ -345,6 +345,75 @@ def test_download_rejects_unknown_format(client, mock_denoiser) -> None:
     assert "Unsupported format" in d.json()["detail"]
 
 
+def _completed_job(client) -> str:
+    """Upload a file that the stand-in engine restores, and return its job ID."""
+    r = client.post(
+        "/api/v1/denoise",
+        files={"file": ("Old Song.wav", SMALL_WAV, "audio/wav")},
+    )
+    assert r.json()["status"] == "completed"
+    return r.json()["job_id"]
+
+
+def test_download_of_the_original_serves_the_jobs_original(client, mock_denoiser) -> None:
+    """track=original serves the original the engine kept, named for the upload."""
+    from urllib.parse import unquote
+
+    from app.routes import denoise as denoise_module
+
+    job_id = _completed_job(client)
+    d = client.get(f"/api/v1/download/{job_id}?track=original")
+
+    assert d.status_code == 200
+    assert d.content == b"RIFF" + b"\x01" * 100
+    assert d.headers["content-type"] == "audio/wav"
+    assert "Old Song_original.wav" in unquote(d.headers["content-disposition"])
+    assert job_id not in denoise_module.job_manager._downloading
+
+
+def test_download_of_the_restored_track_is_the_default(client, mock_denoiser) -> None:
+    """track=restored serves the same file as a download without a track."""
+    job_id = _completed_job(client)
+
+    named = client.get(f"/api/v1/download/{job_id}?track=restored")
+    default = client.get(f"/api/v1/download/{job_id}")
+
+    assert named.status_code == 200
+    assert named.content == default.content == b"RIFF" + b"\x00" * 100
+
+
+@pytest.mark.parametrize("track", ["dry", "ORIGINAL ", "", "original;rm", "../original"])
+def test_download_of_an_unknown_track_is_refused(client, mock_denoiser, track: str) -> None:
+    """Only the two named tracks are served; anything else is a 400 before any file access."""
+    job_id = _completed_job(client)
+    d = client.get(f"/api/v1/download/{job_id}", params={"track": track})
+
+    assert d.status_code == 400
+    assert "Unsupported track" in d.json()["detail"]
+
+
+def test_download_of_the_original_in_another_format_is_refused(client, mock_denoiser) -> None:
+    """The original is kept as WAV only, so no conversion of it is started."""
+    job_id = _completed_job(client)
+    d = client.get(f"/api/v1/download/{job_id}?track=original&format=mp3")
+
+    assert d.status_code == 400
+    assert "WAV" in d.json()["detail"]
+
+
+def test_download_of_a_missing_original_is_a_404(client, mock_denoiser) -> None:
+    """A job whose original is gone answers 404, not 500, and releases its hold."""
+    from app.routes import denoise as denoise_module
+
+    job_id = _completed_job(client)
+    client.app.state.file_store.original_path(job_id).unlink()
+
+    d = client.get(f"/api/v1/download/{job_id}?track=original")
+
+    assert d.status_code == 404
+    assert job_id not in denoise_module.job_manager._downloading
+
+
 def test_download_converts_to_requested_format(client, mock_denoiser, monkeypatch) -> None:
     """A non-wav format is served with matching name and media type."""
     from app.routes import denoise as denoise_module

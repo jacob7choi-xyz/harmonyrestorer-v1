@@ -17,6 +17,7 @@ from pathlib import Path
 import numpy as np
 import torch
 
+from app.config import OPGAN_OUTPUT_LEAD_SAMPLES
 from app.models.chunking import chunk_audio, overlap_add
 from app.models.op_gan import OpGANGenerator
 from app.services.wav_io import load_mono, write_wav_atomic
@@ -25,6 +26,8 @@ logger = logging.getLogger(__name__)
 
 _TARGET_SR = 16_000
 _BATCH_SIZE = 8  # frames per GPU batch
+# Zeros appended before the fractional shift, so it draws on silence, not the other end
+_SHIFT_PADDING = 64
 
 
 class CheckpointMismatchError(Exception):
@@ -221,6 +224,32 @@ class OpGANDenoiserService:
         np.clip(restored, -1.0, 1.0, out=restored)
         return restored
 
+    def write_original(self, input_path: Path) -> Path:
+        """Write the input as this engine reads it, lined up with its output.
+
+        The samples are the ones denoise restores, before any scaling, moved earlier
+        by OPGAN_OUTPUT_LEAD_SAMPLES so that a blend of the two does not cancel
+        between them. They are clipped to full scale and written as a 16kHz 16-bit
+        WAV in the output directory.
+
+        Args:
+            input_path: Path to the input audio file.
+
+        Returns:
+            Path to the original, in the output directory.
+
+        Raises:
+            RuntimeError: If the output path would leave the output directory.
+        """
+        audio = load_mono(input_path, _TARGET_SR)
+        aligned = _advance(audio.astype(np.float64), OPGAN_OUTPUT_LEAD_SAMPLES)
+        np.clip(aligned, -1.0, 1.0, out=aligned)
+        output_path = (self.output_dir / f"{input_path.stem}_opgan_original.wav").resolve()
+        if not output_path.is_relative_to(self.output_dir):
+            raise RuntimeError("Output path escapes output directory")
+        write_wav_atomic(output_path, aligned.astype(np.float32), _TARGET_SR)
+        return output_path
+
     def denoise(self, input_path: Path) -> Path:
         """Run OpGAN denoising on *input_path* and return the cleaned output path.
 
@@ -265,3 +294,16 @@ class OpGANDenoiserService:
             duration / max(elapsed, 0.001),
         )
         return output_path
+
+
+def _advance(audio: np.ndarray, samples: float) -> np.ndarray:
+    """Return *audio* moved earlier by *samples*, which may be a fraction of one.
+
+    The shift is a linear phase applied to the spectrum of the zero-padded signal, so
+    it is exact for every frequency below Nyquist; the padding is cut off again.
+    """
+    padded = audio.size + _SHIFT_PADDING
+    spectrum = np.fft.rfft(audio, n=padded)
+    cycles_per_sample = np.fft.rfftfreq(padded)
+    spectrum *= np.exp(2j * np.pi * cycles_per_sample * samples)
+    return np.fft.irfft(spectrum, n=padded)[: audio.size]

@@ -14,7 +14,7 @@ The site is at [harmonyrestorer.online](https://harmonyrestorer.online). Its bac
 - Uploads up to 4 MB and 10 minutes. 4 MB holds about 24 seconds of CD-quality WAV or about 4.4 minutes of 128 kbps MP3; a 10-minute recording fits only at about 56 kbps or less.
 - One restore at a time. While one runs, another upload fails (going by the code, the page shows "Upload failed (429)"), and a page waiting on a status check keeps retrying for up to 5 minutes before it reports a timeout.
 - A request that needs a fresh environment waits for the backend to start. In four such starts on 2026-11-07, all of an image that had already run once, the first request took about 16 seconds twice, and startup took about 6 seconds twice. The first start of a newly deployed image took about 78 seconds, which is why each deploy warms the new version before visitors reach it. Starts after a quiet period have not been measured on their own.
-- Results can be downloaded for 20 minutes. One can be lost sooner: AWS replaces the backend's environment every few hours, according to its documentation, and may do so after a quiet period; each deploy also starts a new one. A lost result returns 404.
+- Results can be downloaded for 20 minutes. Each job also keeps its input as the engine read it (16 kHz mono), so the page can blend it with the restoration; it is deleted with the result. One can be lost sooner: AWS replaces the backend's environment every few hours, according to its documentation, and may do so after a quiet period; each deploy also starts a new one. A lost result returns 404.
 
 Run locally, the defaults are 50 MB and 10 minutes, and jobs are kept for an hour.
 
@@ -55,9 +55,12 @@ curl http://localhost:8000/api/v1/status/{job_id}
 
 # Download the result (format: wav, mp3, flac, ogg, or m4a; default wav)
 curl -O "http://localhost:8000/api/v1/download/{job_id}?format=mp3"
+
+# Download the input as the engine read it, lined up with the result (WAV only)
+curl -O "http://localhost:8000/api/v1/download/{job_id}?track=original"
 ```
 
-The status endpoint is there for clients that poll. The format choice changes only the container and encoding, and downloads are named after the uploaded file, reduced to safe characters, with a `_restored` suffix.
+The status endpoint is there for clients that poll. The format choice changes only the container and encoding, and downloads are named after the uploaded file, reduced to safe characters, with a `_restored` or `_original` suffix. The original is the 16 kHz mono input OpGAN restored, moved by a fraction of a sample to line up with the restoration (`OPGAN_OUTPUT_LEAD_SAMPLES` in `backend/app/config.py`); with the UVR engine no original is kept, and the request returns 404.
 
 > **Note:** Interactive docs are disabled by default. Set `ENABLE_DOCS=true` in `.env` to enable `/api/docs` and `/api/redoc` for local development.
 

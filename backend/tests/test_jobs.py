@@ -117,6 +117,7 @@ def test_run_denoiser_moves_output_into_place(tmp_path, monkeypatch) -> None:
     mgr = JobManager()
     mgr._denoiser = MagicMock()
     mgr._denoiser.denoise.side_effect = fake_denoise
+    mgr._denoiser.write_original.return_value = None
 
     processing_time = mgr.run_denoiser(JOB, input_file, LocalFileStore(processed))
 
@@ -146,6 +147,7 @@ def test_run_denoiser_failure_removes_intermediate_output(tmp_path, monkeypatch)
     mgr = JobManager()
     mgr._denoiser = MagicMock()
     mgr._denoiser.denoise.side_effect = fake_denoise
+    mgr._denoiser.write_original.return_value = None
     # Force the final rename to fail: the destination is a directory
     (processed / f"{ORPHAN}_denoised.wav").mkdir()
 
@@ -153,6 +155,152 @@ def test_run_denoiser_failure_removes_intermediate_output(tmp_path, monkeypatch)
         mgr.run_denoiser(ORPHAN, input_file, LocalFileStore(processed))
 
     assert not intermediate.exists()
+    assert not input_file.exists()
+
+
+def _engine_with_original(processed: Path, *, fail_original: bool = False) -> MagicMock:
+    """A stand-in engine that writes its output and, unless told to fail, its original."""
+    engine = MagicMock()
+
+    def fake_denoise(path: Path) -> Path:
+        output = processed / f"{path.stem}_opgan.wav"
+        output.write_bytes(b"RIFF restored")
+        return output
+
+    def fake_original(path: Path) -> Path:
+        if fail_original:
+            raise OSError("disk full")
+        original = processed / f"{path.stem}_original_tmp.wav"
+        original.write_bytes(b"RIFF original")
+        return original
+
+    engine.denoise.side_effect = fake_denoise
+    engine.write_original.side_effect = fake_original
+    return engine
+
+
+def test_run_denoiser_stores_the_engines_original(tmp_path: Path) -> None:
+    """The original the engine writes becomes the job's, and its temporary file is gone."""
+    processed = tmp_path / "processed"
+    processed.mkdir()
+    input_file = tmp_path / "input.wav"
+    input_file.write_bytes(b"RIFF input")
+    files = LocalFileStore(processed)
+    mgr = JobManager()
+    mgr._denoiser = _engine_with_original(processed)
+
+    mgr.run_denoiser(JOB, input_file, files)
+
+    assert files.original_path(JOB).read_bytes() == b"RIFF original"
+    assert files.result_path(JOB).read_bytes() == b"RIFF restored"
+    assert sorted(p.name for p in processed.iterdir()) == sorted(
+        [f"{JOB}_denoised.wav", f"{JOB}_original.wav"]
+    )
+    assert not input_file.exists()
+
+
+def test_an_original_written_at_its_stored_name_is_kept(tmp_path: Path) -> None:
+    """A file the job has moved in is not removed as a leftover, even at the same name."""
+    processed = tmp_path / "processed"
+    processed.mkdir()
+    input_file = tmp_path / "input.wav"
+    input_file.write_bytes(b"RIFF input")
+    files = LocalFileStore(processed)
+    mgr = JobManager()
+    mgr._denoiser = _engine_with_original(processed)
+
+    def at_stored_name(path: Path) -> Path:
+        original = files.original_path(JOB)
+        original.write_bytes(b"RIFF original")
+        return original
+
+    mgr._denoiser.write_original.side_effect = at_stored_name
+
+    mgr.run_denoiser(JOB, input_file, files)
+
+    assert files.original_path(JOB).read_bytes() == b"RIFF original"
+
+
+def test_run_denoiser_stores_no_original_when_the_engine_keeps_none(tmp_path: Path) -> None:
+    """An engine that returns no original leaves the job with its result only."""
+    processed = tmp_path / "processed"
+    processed.mkdir()
+    input_file = tmp_path / "input.wav"
+    input_file.write_bytes(b"RIFF input")
+    files = LocalFileStore(processed)
+    mgr = JobManager()
+    mgr._denoiser = _engine_with_original(processed)
+    mgr._denoiser.write_original.side_effect = None
+    mgr._denoiser.write_original.return_value = None
+
+    mgr.run_denoiser(JOB, input_file, files)
+
+    assert files.result_path(JOB).exists()
+    assert not files.original_path(JOB).exists()
+
+
+def test_a_failure_after_the_original_is_stored_removes_it(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """If the result cannot be stored, the job fails and the user's audio is not left behind."""
+    processed = tmp_path / "processed"
+    processed.mkdir()
+    input_file = tmp_path / "input.wav"
+    input_file.write_bytes(b"RIFF input")
+    files = LocalFileStore(processed)
+    mgr = JobManager()
+    mgr._denoiser = _engine_with_original(processed)
+    # The final rename fails: the destination is a directory
+    files.result_path(ORPHAN).mkdir()
+
+    with pytest.raises(OSError) as raised:
+        mgr.run_denoiser(ORPHAN, input_file, files)
+
+    # The rename's own error reaches the caller, not the failed removal of the directory
+    assert raised.value.filename2 == str(files.result_path(ORPHAN))
+    assert "Could not remove the files of failed job" in caplog.text
+    assert not files.original_path(ORPHAN).exists()
+    assert [p.name for p in processed.iterdir()] == [f"{ORPHAN}_denoised.wav"]
+    assert files.result_path(ORPHAN).is_dir()
+    assert not input_file.exists()
+
+
+def test_a_failure_writing_the_original_fails_the_job_and_leaves_nothing(tmp_path: Path) -> None:
+    """An original that cannot be written fails the job, with no result or output left."""
+    processed = tmp_path / "processed"
+    processed.mkdir()
+    input_file = tmp_path / "input.wav"
+    input_file.write_bytes(b"RIFF input")
+    files = LocalFileStore(processed)
+    mgr = JobManager()
+    mgr._denoiser = _engine_with_original(processed, fail_original=True)
+
+    with pytest.raises(OSError, match="disk full"):
+        mgr.run_denoiser(JOB, input_file, files)
+
+    assert list(processed.iterdir()) == []
+    assert not input_file.exists()
+
+
+def test_a_failure_storing_the_original_removes_its_temporary_file(tmp_path: Path) -> None:
+    """If the original cannot be moved in, the engine's copy of the user's audio goes too."""
+    processed = tmp_path / "processed"
+    processed.mkdir()
+    input_file = tmp_path / "input.wav"
+    input_file.write_bytes(b"RIFF input")
+    files = LocalFileStore(processed)
+    mgr = JobManager()
+    mgr._denoiser = _engine_with_original(processed)
+    # The rename fails: the destination is a directory
+    files.original_path(JOB).mkdir()
+
+    with pytest.raises(OSError) as raised:
+        mgr.run_denoiser(JOB, input_file, files)
+
+    assert raised.value.filename2 == str(files.original_path(JOB))
+    assert [p.name for p in processed.iterdir()] == [f"{JOB}_original.wav"]
+    assert files.original_path(JOB).is_dir()
+    assert not files.result_path(JOB).exists()
     assert not input_file.exists()
 
 

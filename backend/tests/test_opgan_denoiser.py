@@ -495,3 +495,68 @@ class TestInputPeak:
             OpGANDenoiserService(
                 tmp_path, tmp_path / "model.pt", expected_sha256=_FAKE_SHA256, input_peak=peak
             )
+
+
+class TestWriteOriginal:
+    """The original is the engine's input, moved to line up with the engine's output."""
+
+    _RATE = 16_000
+
+    def _service(self, tmp_path: Path) -> OpGANDenoiserService:
+        return OpGANDenoiserService(
+            tmp_path / "out", tmp_path / "model.pt", expected_sha256=_FAKE_SHA256
+        )
+
+    def test_the_original_is_the_input_moved_earlier_by_the_output_lead(
+        self, tmp_path: Path
+    ) -> None:
+        from app.config import OPGAN_OUTPUT_LEAD_SAMPLES
+
+        n = np.arange(2 * self._RATE)
+        frequency = 1_000.0
+        tone = 0.5 * np.sin(2 * np.pi * frequency * n / self._RATE)
+        source = tmp_path / "in.wav"
+        sf.write(str(source), tone, self._RATE, subtype="FLOAT")
+
+        original, rate = sf.read(str(self._service(tmp_path).write_original(source)))
+
+        expected = 0.5 * np.sin(
+            2 * np.pi * frequency * (n + OPGAN_OUTPUT_LEAD_SAMPLES) / self._RATE
+        )
+        assert rate == self._RATE
+        assert original.size == tone.size
+        # Away from the edges, where the shift has no samples to draw on; one 16-bit step
+        middle = slice(200, -200)
+        np.testing.assert_allclose(original[middle], expected[middle], atol=2 / 32768)
+
+    def test_the_original_is_written_as_16_bit_mono_in_the_output_directory(
+        self, tmp_path: Path
+    ) -> None:
+        source = tmp_path / "in.wav"
+        stereo = np.random.default_rng(0).uniform(-0.5, 0.5, (self._RATE, 2))
+        sf.write(str(source), stereo, self._RATE, subtype="PCM_16")
+        service = self._service(tmp_path)
+
+        path = service.write_original(source)
+
+        info = sf.info(str(path))
+        assert path.parent == service.output_dir
+        assert (info.channels, info.samplerate, info.subtype) == (1, self._RATE, "PCM_16")
+
+    def test_the_original_stays_within_full_scale(self, tmp_path: Path) -> None:
+        # A fractional shift of a full-scale square wave overshoots between samples
+        square = np.where(np.arange(self._RATE) % 40 < 20, 1.0, -1.0)
+        source = tmp_path / "in.wav"
+        sf.write(str(source), square, self._RATE, subtype="FLOAT")
+
+        original, _ = sf.read(str(self._service(tmp_path).write_original(source)), dtype="int16")
+
+        # Clipped to full scale, not wrapped round to the opposite sign. The shift moves
+        # each transition, so the signs are compared only inside the plateaus.
+        assert original.max() == 32767
+        assert original.min() == -32768
+        plateaus = (np.arange(self._RATE) % 20 >= 5) & (np.arange(self._RATE) % 20 < 15)
+        inside = (
+            plateaus & (np.arange(self._RATE) >= 100) & (np.arange(self._RATE) < self._RATE - 100)
+        )
+        assert np.all(np.sign(original[inside]) == np.sign(square[inside]))

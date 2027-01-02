@@ -15,8 +15,9 @@ logger = logging.getLogger(__name__)
 # Header allowance per WAV file
 _WAV_HEADER_BYTES = 1024
 
-# OpGAN: the intermediate and the final 16 kHz mono 16-bit WAV.
-_OPGAN_FILES = 2
+# OpGAN: the engine's output, the job's result and the job's original, each a 16 kHz mono
+# 16-bit WAV.
+_OPGAN_FILES = 3
 _OPGAN_FILE_BYTES_PER_S = 16_000 * 1 * 2
 
 # UVR-DeNoise through audio-separator 0.44.2. Each stem is 44.1 kHz stereo at up to
@@ -36,12 +37,21 @@ class Denoiser(Protocol):
     """What the job pipeline needs from an engine.
 
     An engine is expected to return a 16 kHz mono 16-bit WAV inside its output
-    directory and to remove the other files it writes there. The output size cap and
+    directory and to remove the other files it writes there, except the original
+    write_original returns, which the job moves in or removes. The output size cap and
     the download path in routes/denoise.py rely on this; it is not checked at runtime.
     """
 
     def denoise(self, input_path: Path) -> Path:
         """Denoise *input_path* and return the path of the restored WAV."""
+        ...
+
+    def write_original(self, input_path: Path) -> Path | None:
+        """Write *input_path* as a 16 kHz mono 16-bit WAV lined up with the restored one.
+
+        Returns its path inside the output directory, or None for an engine whose
+        alignment with its output is not known, which then offers no blend.
+        """
         ...
 
 
