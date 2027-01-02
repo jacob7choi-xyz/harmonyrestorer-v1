@@ -89,3 +89,61 @@ A run writes `results.json` under `data/v1_real_78/<UTC start>/`, not tracked, h
 - One engine path, on the author's machine. The live image's ffmpeg (7.1.5) differs from the Mac's, and decoded lengths differed slightly between them (`audio_decode.py`).
 - The figures are signal-level and say nothing about what is audible.
 - M2's lower levels add 16-bit quantisation at a lower level, as an upload at that level would carry.
+
+## What the run found
+
+> **Note:** This section was added on 2027-01-02, after the run. It changes nothing fixed above.
+
+The measurement ran at 00:03:54 UTC on 2027-01-02, on main `aa49d06` (the merge of its code), and wrote `data/v1_real_78/20270102T000354Z/results.json` (not tracked; SHA-256 `f5c0ca92c74c41e3f3544d9cec334d3cea95e7bf6367a2a90b2143ce7e980807`). It ran on the author's machine with ffmpeg 9.0.2, measured all 10 sides (1,042 frames, 82 to 126 per side) with no frame left out, and took 53 s of wall-clock time. The decoded and restored audio was removed when the run ended, and none of it was listened to.
+
+### M1
+
+Band energy ratio of v1's output against its input, in dB: the mean over the 10 sides, with the lowest and highest side in parentheses for all frames, and the mean over sides for the loud and quiet frames. The input contrast is the input's loud-over-quiet band energy, in dB.
+
+| Band | Hertz | All frames | Loud | Quiet | Input contrast |
+|---|---|---|---|---|---|
+| 1 | 0 to 250 Hz | 4.10 (-2.51 to 12.93) | 3.05 | 5.64 | 1.86 (-2.38 to 6.33) |
+| 2 | 250 to 500 Hz | -0.04 (-0.14 to 0.18) | -0.10 | 0.14 | 9.31 (3.71 to 20.37) |
+| 3 | 500 to 1,000 Hz | -0.07 (-0.16 to 0.13) | -0.09 | 0.01 | 11.25 (5.77 to 16.47) |
+| 4 | 1 to 2 kHz | -0.27 (-0.42 to -0.13) | -0.19 | -0.38 | 8.05 (4.42 to 12.14) |
+| 5 | 2 to 4 kHz | -0.86 (-1.54 to -0.42) | -0.68 | -1.07 | 5.54 (0.21 to 12.89) |
+| 6 | 4 to 8 kHz | -9.33 (-10.25 to -8.29) | -9.21 | -9.39 | 1.26 (-1.46 to 4.83) |
+
+The signed band differences over all frames are 0.21, 0.07, 0.03, -0.22, -1.01 and -19.75 dB for bands 1 to 6. In band 1, the energy ratio is positive on 6 of the 10 sides.
+
+| Reading | What was found |
+|---|---|
+| Band 6 cut at least 3 dB more than every one of bands 1 to 5 in the loud frames | Matched: -9.21 dB against -0.68 dB or less. Band 6's input contrast is 1.26 dB, below 3 dB, so by the reading fixed above this fits the removal of surface noise, not muffling |
+| Band 6's loud and quiet ratios within 1 dB | Matched: -9.21 and -9.39 dB |
+| Band 6 cut at least 3 dB less in the loud frames | Not matched |
+| A band with a positive energy ratio | Matched in band 1, at 4.10 dB |
+
+In bands 2 to 5, whose input contrast is between 5.54 and 11.25 dB, the energy ratio lies between -0.86 and -0.04 dB over all frames.
+
+### M2
+
+The sides' own peaks lie between -16.41 and -4.86 dBFS. Against the output at the training level, the SI-SNR of each level's output is:
+
+| Level | SI-SNR, lowest to highest side | Band 1 energy ratio, mean (lowest to highest) | Largest band 2 to 6 ratio, in size |
+|---|---|---|---|
+| Own | 15.93 to 26.91 | 7.16 (1.49 to 14.54) | 0.99 |
+| 6 dB below training | 22.23 to 31.24 | 3.24 (0.86 to 5.15) | 0.63 |
+| 12 dB below training | 16.66 to 26.36 | 7.78 (2.23 to 11.41) | 1.06 |
+| 20 dB below training | 12.95 to 22.06 | 14.72 (5.96 to 19.78) | 1.34 |
+
+The SI-SNR at the sides' own level is below 30 dB on all 10 sides, so by the rule fixed above, input level changes v1's output beyond a change of scale. The change lies almost entirely in band 1.
+
+### A follow-up check
+
+A scratch script, not committed to the repository, restored the 10 sides again through the same decode and service on the same machine, at their own level and at the training level, and compared whole-side spectra of output and input below 500 Hz. The input's mean sample value was about -0.00002 on every side. v1's output, divided by its gain, had a mean of 0.00168 to 0.00195 at the sides' own level and 0.00026 to 0.00093 at the training level. Below 20 Hz, v1's output held 5.6 dB more energy than its input on average at the own level and 3.7 dB less at the training level; from 20 to 60 Hz and from 60 to 250 Hz it held less than its input on average at both levels (by 2.5 and 0.9 dB at the own level, 4.8 and 1.2 dB at the training level). As an inference from these figures, not a measurement of the model, most of band 1's added energy is a DC offset and energy below 20 Hz that v1 adds at a roughly fixed size, which is larger relative to a quieter input.
+
+### What followed
+
+The M2 rule led to a change to the live engine: since `fix: restore uploads at the peak OpGAN was trained at` (merged as `0b0b772`, live from 2027-01-02 as Lambda version 24), the site scales each upload to the training peak before inference and scales the output back. This measurement runs the service without that option, so a rerun reproduces the figures above.
+
+### What it does not show
+
+- Whether what v1 removes above 4 kHz is only surface noise; the input contrast indicates what the band mostly holds.
+- Whether any of these changes is audible; nothing was listened to.
+- Whether the output at the training level sounds better than the output at the sides' own level.
+- Anything about transfers from after 1922, other instruments, or other transfer chains.
