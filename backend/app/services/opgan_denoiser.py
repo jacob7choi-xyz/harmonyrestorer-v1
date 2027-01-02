@@ -69,14 +69,30 @@ class OpGANDenoiserService:
     original sample rate.
     """
 
-    def __init__(self, output_dir: Path, checkpoint_path: Path, *, expected_sha256: str) -> None:
+    def __init__(
+        self,
+        output_dir: Path,
+        checkpoint_path: Path,
+        *,
+        expected_sha256: str,
+        input_peak: float | None = None,
+    ) -> None:
         """Initialize the OpGAN denoiser service.
 
         Args:
             output_dir: Directory to write denoised output files.
             checkpoint_path: Path to the trained OpGAN checkpoint (.pt).
             expected_sha256: Lowercase hex SHA-256 the checkpoint must have to be loaded.
+            input_peak: Peak each input is scaled to before inference, with the output
+                scaled back by the same gain. None restores the input at its own level.
+
+        Raises:
+            ValueError: If input_peak is not in (0, 1].
         """
+        if input_peak is not None and not 0.0 < input_peak <= 1.0:
+            logger.error("Refusing input_peak %s outside (0, 1]", input_peak)
+            raise ValueError(f"input_peak must be in (0, 1], got {input_peak}")
+        self.input_peak = input_peak
         self.output_dir = Path(output_dir).resolve()
         self.output_dir.mkdir(parents=True, exist_ok=True)
         self.checkpoint_path = Path(checkpoint_path).resolve()
@@ -183,6 +199,28 @@ class OpGANDenoiserService:
         np.clip(result, -1.0, 1.0, out=result)
         return result
 
+    def _restore_at_input_peak(self, audio: np.ndarray) -> np.ndarray:
+        """Restore *audio* at input_peak, then return it at its own level.
+
+        The model was trained on recordings scaled to one peak, and its output does not
+        scale with its input, so an upload is restored at that peak and scaled back. A
+        silent input, which no gain reaches the peak from, is restored as given.
+
+        Args:
+            audio: 1D float32 array at 16kHz.
+
+        Returns:
+            Restored audio as 1D float32 array, same length as input, in [-1, 1].
+        """
+        peak = float(np.max(np.abs(audio)))
+        if self.input_peak is None or peak == 0.0:
+            return self._restore_audio(audio)
+        gain = self.input_peak / peak
+        logger.info("Scaling input by %.1f dB to peak %.2f", 20 * np.log10(gain), self.input_peak)
+        restored = self._restore_audio((audio * gain).astype(np.float32)) / np.float32(gain)
+        np.clip(restored, -1.0, 1.0, out=restored)
+        return restored
+
     def denoise(self, input_path: Path) -> Path:
         """Run OpGAN denoising on *input_path* and return the cleaned output path.
 
@@ -204,7 +242,7 @@ class OpGANDenoiserService:
         audio = load_mono(input_path, _TARGET_SR)
 
         start_time = time.perf_counter()
-        restored = self._restore_audio(audio)
+        restored = self._restore_at_input_peak(audio)
         elapsed = time.perf_counter() - start_time
 
         # Release GPU memory between jobs

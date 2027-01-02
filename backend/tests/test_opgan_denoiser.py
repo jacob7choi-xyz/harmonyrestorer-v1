@@ -406,3 +406,92 @@ class TestOpGANDenoise:
         # Output should be mono
         info = sf.info(str(result))
         assert info.channels == 1
+
+
+def _offset_generator(mock_gen_cls: MagicMock, offset: float) -> MagicMock:
+    """A stand-in generator that adds a fixed offset, which does not scale with its input."""
+    mock_gen = mock_gen_cls.return_value
+    mock_gen.to.return_value = mock_gen
+    mock_gen.eval.return_value = mock_gen
+    mock_gen.side_effect = lambda tensor: tensor + offset
+    return mock_gen
+
+
+def _restore_wav(service: OpGANDenoiserService, samples: np.ndarray, path: Path) -> np.ndarray:
+    """Write *samples* as a 16-bit WAV, restore it, and read the output back."""
+    import torch
+
+    sf.write(str(path), samples, 16_000, subtype="PCM_16")
+    service._device = torch.device("cpu")
+    output, _ = sf.read(str(service.denoise(path)), dtype="float64")
+    return np.asarray(output)
+
+
+class TestInputPeak:
+    """The live engine restores every upload at the peak the model was trained at."""
+
+    _OFFSET = 0.01
+    # One 16-bit step, the resolution of the WAVs the service reads and writes
+    _STEP = 1.0 / 32768
+
+    def _signal(self) -> np.ndarray:
+        rng = np.random.default_rng(0)
+        signal = rng.uniform(-1.0, 1.0, 32_000)
+        return signal / np.max(np.abs(signal))
+
+    @patch("app.services.opgan_denoiser.OpGANGenerator")
+    def test_the_live_engine_output_does_not_depend_on_the_upload_level(
+        self, mock_gen_cls: MagicMock, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from app.config import DenoiserEngine, settings
+        from app.services.engines import build_denoiser
+
+        monkeypatch.setattr(settings, "processed_dir", tmp_path / "processed")
+        service = build_denoiser(DenoiserEngine.OPGAN)
+        assert isinstance(service, OpGANDenoiserService)
+        service._generator = _offset_generator(mock_gen_cls, self._OFFSET)
+
+        quiet = _restore_wav(service, 0.2 * self._signal(), tmp_path / "quiet.wav")
+        loud = _restore_wav(service, 0.95 * self._signal(), tmp_path / "loud.wav")
+
+        # Both reach the model at the same peak, so each comes back at its own level with
+        # the same shape: the quiet output is the loud one scaled by the level difference.
+        np.testing.assert_allclose(quiet, loud * (0.2 / 0.95), atol=4 * self._STEP)
+
+    @patch("app.services.opgan_denoiser.OpGANGenerator")
+    def test_without_an_input_peak_the_input_is_restored_as_given(
+        self, mock_gen_cls: MagicMock, tmp_path: Path
+    ) -> None:
+        service = OpGANDenoiserService(
+            tmp_path / "out", tmp_path / "model.pt", expected_sha256=_FAKE_SHA256
+        )
+        service._generator = _offset_generator(mock_gen_cls, self._OFFSET)
+        samples = 0.2 * self._signal()
+
+        restored = _restore_wav(service, samples, tmp_path / "in.wav")
+
+        np.testing.assert_allclose(restored, samples + self._OFFSET, atol=2 * self._STEP)
+
+    @patch("app.services.opgan_denoiser.OpGANGenerator")
+    def test_a_silent_input_is_restored_unscaled(
+        self, mock_gen_cls: MagicMock, tmp_path: Path
+    ) -> None:
+        service = OpGANDenoiserService(
+            tmp_path / "out",
+            tmp_path / "model.pt",
+            expected_sha256=_FAKE_SHA256,
+            input_peak=0.95,
+        )
+        service._generator = _offset_generator(mock_gen_cls, self._OFFSET)
+
+        restored = _restore_wav(service, np.zeros(32_000), tmp_path / "silent.wav")
+
+        assert np.all(np.isfinite(restored))
+        np.testing.assert_allclose(restored, self._OFFSET, atol=self._STEP)
+
+    @pytest.mark.parametrize("peak", [0.0, -0.5, 1.5])
+    def test_an_input_peak_outside_full_scale_is_refused(self, peak: float, tmp_path: Path) -> None:
+        with pytest.raises(ValueError, match="input_peak"):
+            OpGANDenoiserService(
+                tmp_path, tmp_path / "model.pt", expected_sha256=_FAKE_SHA256, input_peak=peak
+            )
